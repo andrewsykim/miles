@@ -1,10 +1,11 @@
 ---
 title: Google TPUs
-description: Run Miles on Google Cloud TPU v7x through torch_tpu, with the torchtitan trainer and sglang-torchtpu sharing one host.
+description: Run Miles on Google Cloud TPU v7x through torch_tpu, on one host with sglang-torchtpu or on KubeRay with vllm-torchtpu.
 ---
 Miles runs on Google Cloud TPU v7x through [torch_tpu](https://github.com/google-pytorch/torch_tpu).
-The torchtitan backend trains and [sglang-torchtpu](https://github.com/sgl-project/sglang-torchtpu)
-serves rollouts as an external engine. Megatron-LM is not supported on TPU.
+The torchtitan backend trains with [sglang-torchtpu](https://github.com/sgl-project/sglang-torchtpu)
+on one host over ICI, or the FSDP backend trains with [vllm-torchtpu](https://github.com/vllm-project/vllm-torchtpu)
+on KubeRay over tpu-sync ([KubeRay on GKE (TPU7x)](#kuberay-on-gke-tpu7x)). Megatron-LM is not supported on TPU.
 
 ## Layout
 
@@ -47,6 +48,56 @@ The first step of a cold run compiles the trainer's programs, and sglang has to 
 every training run. The
 [README](https://github.com/radixark/miles/blob/main/scripts/tpu/README.md) covers both, along with
 the recipes, the compile cache, and per-model trainer settings.
+
+## KubeRay on GKE (TPU7x)
+
+[`scripts/tpu/run_qwen3_0_6b_kuberay.py`](https://github.com/radixark/miles/blob/main/scripts/tpu/run_qwen3_0_6b_kuberay.py)
+runs FSDP + `vllm-torchtpu` GRPO on Qwen3-0.6B against an existing KubeRay `RayCluster`, syncing
+weights host to host with `--update-weight-transfer-mode tpu-sync`.
+
+### Cluster shape and layouts
+
+- **Head**: CPU pod running `train.py`, the Miles router, and the rollout controller (`MILES_ACCELERATOR=tpu`
+  is safe without a TPU).
+- **TPU workers**: v7x `2x2x1` hosts (`google.com/tpu: 4`) started with `--resources='{"TPU": 8}'` and
+  KubeRay `tpu-group-<n>` labels; Miles pins trainer and engine placement groups to separate slices when available.
+- **Shared storage & image**: a volume mounted at the same path on every pod (e.g. GCS FUSE at `/data`),
+  and an image with `torch_tpu`, `vllm-torchtpu`, `tpu-sync`, and Miles' Python dependencies.
+
+| Live 2x2x1 slices | Default 4+4 (`--num-trainer-devices 4 --rollout-num-devices 4`) | Full-slice 8+8 (`--num-trainer-devices 8 --rollout-num-devices 8`) |
+|---|---|---|
+| Two or more | trainer on devices 0-3 of one slice, engine on devices 0-3 of another | trainer on full slice A (0-7), engine(s) on full slice B (0-7) |
+| One | trainer on devices 0-3 (offset 0), engine on devices 4-7 (offset 4) | requires two slices |
+
+### Submit a run
+
+Stage the checkout on the shared volume and run the launcher inside the head pod with
+`MILES_SCRIPT_EXTERNAL_RAY=1` (required so the launcher submits to the running Ray instead of restarting it).
+See [`scripts/tpu/run_qwen3_0_6b_kuberay.py`](https://github.com/radixark/miles/blob/main/scripts/tpu/run_qwen3_0_6b_kuberay.py)
+for all CLI flags (including TPU counts, `--eval-data`, and `--extra-args`):
+
+```bash
+HEAD=$(kubectl get pod -l ray.io/cluster=<cluster>,ray.io/node-type=head -o name)
+# stage excluding .git/caches; use a fresh path (e.g. tmp/miles-v2) when re-staging over GCS FUSE
+gcloud storage rsync -r -x '(^|.*/)(\.git|__pycache__|\.pytest_cache)(/|$)' . gs://<bucket>/tmp/miles
+kubectl exec -it "$HEAD" -c ray-head -- bash -c '
+  pip install --target /data/tmp/miles-pydeps --no-deps polars==1.42.1 polars-runtime-32==1.42.1 &&
+  cd /data/tmp/miles &&
+  PYTHONPATH=.:/data/tmp/miles-pydeps${PYTHONPATH:+:$PYTHONPATH} MILES_SCRIPT_EXTERNAL_RAY=1 \
+    python3 scripts/tpu/run_qwen3_0_6b_kuberay.py train --compile-cache-dir /data/tmp/miles-cache'
+```
+
+### Caveats
+
+- **Spot preemption & compile cache**: keep `--compile-cache-dir` on shared storage so trainer and vLLM
+  caches survive preemptions; use a fresh cache dir per `torch_tpu`/`vllm` build.
+- **`LIBTPU_INIT_ARGS`**: the launcher sets `--xla_tpu_bf16_emission_mode=PROMOTE_F32`,
+  `--xla_tpu_use_enhanced_launch_barrier=false`, and `--xla_tpu_use_associative_scan_emitter=false`;
+  keep all three if overriding `LIBTPU_INIT_ARGS`.
+- **Pod-wide GKE env**: Miles strips whole-host GKE TPU env vars inside each sub-host process before
+  `torch_tpu` initializes; do not try to clear them via Ray's `runtime_env`.
+- **Stopping & TPU counts**: stop runs with `ray job stop` (not `kill -9`, which can wedge VFIO devices),
+  and never request fractional TPU quantities from Ray.
 
 ## Next steps
 
