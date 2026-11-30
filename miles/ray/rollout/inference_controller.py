@@ -5,8 +5,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
-
+from miles.backends.sglang_utils.constants import (
+    GPU_MEMORY_TYPE_CUDA_GRAPH,
+    GPU_MEMORY_TYPE_KV_CACHE,
+    GPU_MEMORY_TYPE_WEIGHTS,
+)
 from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient
 from miles.ray.rollout.engine_topology_reporter import EngineTopologyReporter
 from miles.ray.rollout.eval_fleet import EvalFleetInfo, EvalFleetPin, InferenceControllerEvalFleet
@@ -516,4 +519,5 @@ def _compute_server_cell_meta_from_info(info: CellInfo) -> ServerCellMetadata:
         update_weights=info.meta["update_weights"],
         health_check_timeout_seconds=info.meta["health_check_timeout_seconds"],
         workers_hash=info.workers_hash,
+        engine_type=info.meta.get("engine_type", "sglang"),
     )

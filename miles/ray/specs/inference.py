@@ -8,7 +8,8 @@ from miles.backends.sglang_utils.sglang_api_client import WorkerType
 from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupConfig
 from miles.backends.sglang_utils.sglang_engine import compute_engine_launch_cmd, compute_health_check_timeout_seconds
 from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig
-from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
+from miles.backends.vllm_utils.launch_server import compute_vllm_launch_cmd
+from miles.platforms import current_platform
 from miles.rollout.session.config import compute_session_server_config
 from miles.router.backend import make_router_backend
 from miles.utils.args.configs.scaling import ScalingConfig
@@ -341,11 +342,21 @@ class InferenceEngineSpec(BaseCommandSpec):
         num_workers_per_cell = ctx.num_workers_per_cell
         group_scaling = ctx.scaling.sglang_scaling.group(model_name=self.model_cfg.name, group_index=self.group_index)
         interpreter_prefix = self.interpreter_prefix
-        dist_init = ctx.self_addrs["dist_init"]
         # TODO: only node 0's seed is used by sglang; node != 0 should get node 0's number
         random_seed = (
             args.seed + group_scaling.engine_offset + ctx.cell_index * num_workers_per_cell + ctx.worker_in_cell_index
         )
+        if args.rollout_engine == "vllm":
+            return compute_vllm_launch_cmd(
+                args,
+                interpreter_prefix=interpreter_prefix,
+                model_path=server_group_config.overrides.get("model_path") or args.hf_checkpoint,
+                tp_size=server_group_config.num_gpus_per_engine,
+                host=ctx.self_addrs["primary"].host,
+                port=ctx.self_addrs["primary"].port,
+                random_seed=random_seed,
+            )
+        dist_init = ctx.self_addrs["dist_init"]
         return compute_engine_launch_cmd(
             args=args,
             interpreter_prefix=interpreter_prefix,
@@ -417,24 +428,28 @@ def _compute_spec_inference_engine(
         name=compute_engine_pool_id(args, model_idx=model_idx, group_index=group_index),
         category=POOL_CATEGORY_INFERENCE_ENGINE,
         deploy_component=DeployComponent.INFERENCE,
-        port_infos=[
-            PortInfo(name="primary", static_port=8000, allow_dynamic=True),
-            PortInfo(
-                name="dist_init",
-                static_port=9000,
-                mode="master",
-                allow_dynamic=True,
-                num_consecutive=30 + args.sglang.get_value("dp_size", group=server_group_config),
-            ),
-            PortInfo(name="nccl", static_port=10000, allow_dynamic=True),
-            *(
-                [PortInfo(name="disaggregation_bootstrap", static_port=11000, allow_dynamic=True)]
-                if server_group_config.worker_type == WorkerType.PREFILL
-                else []
-            ),
-            PortInfo(name="engine_info_bootstrap", static_port=12000, mode="master", allow_dynamic=True),
-            PortInfo(name=GATE_PORT_NAME, static_port=13000, mode="master", allow_dynamic=True),
-        ],
+        port_infos=(
+            [PortInfo(name="primary", static_port=8000, allow_dynamic=True)]
+            if args.rollout_engine == "vllm"
+            else [
+                PortInfo(name="primary", static_port=8000, allow_dynamic=True),
+                PortInfo(
+                    name="dist_init",
+                    static_port=9000,
+                    mode="master",
+                    allow_dynamic=True,
+                    num_consecutive=30 + args.sglang.get_value("dp_size", group=server_group_config),
+                ),
+                PortInfo(name="nccl", static_port=10000, allow_dynamic=True),
+                *(
+                    [PortInfo(name="disaggregation_bootstrap", static_port=11000, allow_dynamic=True)]
+                    if server_group_config.worker_type == WorkerType.PREFILL
+                    else []
+                ),
+                PortInfo(name="engine_info_bootstrap", static_port=12000, mode="master", allow_dynamic=True),
+                PortInfo(name=GATE_PORT_NAME, static_port=13000, mode="master", allow_dynamic=True),
+            ]
+        ),
         # TODO: reduce complexity around passing around configs later during arguments refactor
         partial_static_meta=StaticMeta(
             values=dict(
@@ -446,6 +461,7 @@ def _compute_spec_inference_engine(
                 needs_offload=server_group_config.needs_offload,
                 update_weights=model_cfg.update_weights,
                 health_check_timeout_seconds=compute_health_check_timeout_seconds(pp_size=server_group_config.pp_size),
+                engine_type=args.rollout_engine,
             ),
         ),
     )
@@ -454,7 +470,9 @@ def _compute_spec_inference_engine(
 def compute_inference_engine_env_vars(
     args, *, tp_size: int, pp_size: int, health_check_timeout_seconds: int
 ) -> dict[str, str]:
-    env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
+    if args.rollout_engine == "vllm":
+        return {**current_platform.noset_visible_devices_env_vars, "VLLM_SERVER_DEV_MODE": "1"}
+    env_vars = dict(current_platform.noset_visible_devices_env_vars) | {
         key: os.environ.get(key, default_val)
         for key, default_val in {
             # DeepEP/NVSHMEM's internal NCCL conflicts with our NCCL and hangs under CUDA graphs.

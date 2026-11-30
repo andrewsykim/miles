@@ -2,7 +2,10 @@ import argparse
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
-from sglang_router.launch_router import RouterArgs
+try:
+    from sglang_router.launch_router import RouterArgs
+except ImportError:
+    RouterArgs = None  # type: ignore[assignment,misc]
 
 from miles.utils.workers.argv_utils import render_cli_argv
 
@@ -55,7 +58,7 @@ def router_args_to_argv(router_args: Mapping[str, object]) -> list[str]:
     )
 
 
-def parse_router_args_argv(argv: list[str]) -> RouterArgs:
+def parse_router_args_argv(argv: list[str]) -> "RouterArgs":
     return RouterArgs.from_cli_args(_make_cli_parser().parse_args(argv))
 
 

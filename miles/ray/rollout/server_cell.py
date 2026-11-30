@@ -8,11 +8,17 @@ from typing import Any
 
 import httpx
 from pydantic import Field
-from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 
-from miles.backends.sglang_utils.sglang_api_client import SGLangApiClient, WorkerType, probe_server_healthy
+from miles.backends.sglang_utils.constants import GPU_MEMORY_TYPE_WEIGHTS
+from miles.backends.sglang_utils.sglang_api_client import (
+    SGLangApiClient,
+    WorkerType,
+    make_engine_api_client,
+    probe_server_healthy,
+)
 from miles.backends.sglang_utils.sglang_engine import build_server_url
 from miles.backends.sglang_utils.sglang_router_api_client import SGLangRouterApiClient
+from miles.backends.vllm_utils.vllm_api_client import VllmApiClient
 from miles.ray.rollout.cell_state import (
     CellAddrInfo,
     CellState,
@@ -64,6 +70,7 @@ class ServerCellMetadata(FrozenStrictBaseModel):
     update_weights: bool
     health_check_timeout_seconds: float
     workers_hash: str
+    engine_type: str = "sglang"
 
 
 @dataclass
@@ -178,13 +185,20 @@ class ServerCell:
     def server_url(self) -> str:
         return self.addr_info.server_url
 
-    def _build_api_client(self, server_url: str) -> SGLangApiClient:
+    def _build_api_client(self, server_url: str) -> SGLangApiClient | VllmApiClient:
+        if self.meta.engine_type != "sglang":
+            return make_engine_api_client(
+                self.meta.engine_type,
+                server_url=server_url,
+                api_key=self.meta.sglang_api_key,
+                admin_api_key=self.meta.sglang_admin_api_key,
+            )
         return SGLangApiClient(
             server_url=server_url, api_key=self.meta.sglang_api_key, admin_api_key=self.meta.sglang_admin_api_key
         )
 
     @property
-    def api_client(self) -> SGLangApiClient:
+    def api_client(self) -> SGLangApiClient | VllmApiClient:
         return self._build_api_client(self.server_url)
 
     async def init(self) -> None:
@@ -257,6 +271,7 @@ class ServerCell:
                         self.meta.health_check_timeout_seconds + STARTUP_PROBE_CLIENT_MARGIN_SECONDS,
                         connect=STARTUP_PROBE_CONNECT_TIMEOUT_SECONDS,
                     ),
+                    **({"engine_type": self.meta.engine_type} if self.meta.engine_type != "sglang" else {}),
                 )
             )
         done, _ = await asyncio.wait({self._startup_probe}, timeout=STARTUP_PROBE_WAIT_PER_TICK_SECONDS)

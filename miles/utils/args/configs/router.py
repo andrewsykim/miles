@@ -1,7 +1,10 @@
 import argparse
 from typing import Any, ClassVar
 
-from sglang_router.launch_router import RouterArgs
+try:
+    from sglang_router.launch_router import RouterArgs
+except ImportError:
+    RouterArgs = None  # type: ignore[assignment,misc]
 
 from miles.router.backend import RouterKind
 from miles.router.dynamo.config import DynamoConfig
@@ -63,7 +66,8 @@ class RouterConfig(BaseConfig):
             const=RouterKind.MILES,
             help="Alias for --router miles.",
         )
-        RouterArgs.add_cli_args(parser, use_router_prefix=True, exclude_host_port=True)
+        if RouterArgs is not None:
+            RouterArgs.add_cli_args(parser, use_router_prefix=True, exclude_host_port=True)
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> dict[str, Any]:
@@ -82,5 +86,6 @@ class RouterConfig(BaseConfig):
 
 def _make_prefixed_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False)
-    RouterArgs.add_cli_args(parser, use_router_prefix=True, exclude_host_port=True)
+    if RouterArgs is not None:
+        RouterArgs.add_cli_args(parser, use_router_prefix=True, exclude_host_port=True)
     return parser

@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 from tqdm import tqdm
 
+from miles.backends.sglang_utils.sglang_api_client import make_engine_api_client
 from miles.rollout.base_types import RolloutFnTrainOutput, stamp_kv_cache_namespace
 from miles.rollout.filter_hub.base_types import MetricGatherer
 from miles.rollout.filter_hub.common_filters import apply_preput_filters
@@ -24,6 +25,17 @@ from miles.utils.types import Sample
 logger = logging.getLogger(__name__)
 
 
+def _abort_worker(args: Namespace, url: str):
+    if args.rollout_engine == "vllm":
+        return make_engine_api_client(
+            "vllm",
+            server_url=url,
+            api_key=args.sglang.base_args["api_key"],
+            admin_api_key=args.sglang.base_args.get("admin_api_key"),
+        ).abort_all_requests()
+    return post(f"{url}/abort_request", {"abort_all": True})
+
+
 async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[list[Sample]]:
     args = state.args
 
@@ -32,9 +44,7 @@ async def abort(state: GenerateState, pendings: set, rollout_id: int) -> list[li
 
     urls = await get_worker_urls(args)
     logger.info(f"Abort request for {urls}")
-    results = await asyncio.gather(
-        *[post(f"{url}/abort_request", {"abort_all": True}) for url in urls], return_exceptions=True
-    )
+    results = await asyncio.gather(*[_abort_worker(args, url) for url in urls], return_exceptions=True)
     for url, result in zip(urls, results, strict=True):
         if isinstance(result, Exception):
             logger.warning(f"Failed to abort worker at {url}: {result}")

@@ -4,7 +4,10 @@ import logging
 import os
 import shlex
 
-from sglang.srt.server_args import ServerArgs
+try:
+    from sglang.srt.server_args import ServerArgs
+except ImportError:
+    ServerArgs = None  # type: ignore[assignment,misc]
 
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled
 from miles.backends.sglang_utils.server_args_utils import server_args_to_argv

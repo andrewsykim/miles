@@ -18,6 +18,7 @@ class TestAbort:
             partial_rollout=True,
             sglang_router_ip="router",
             sglang_router_port=30000,
+            rollout_engine="sglang",
         )
         state = SimpleNamespace(args=args, aborted=False)
         sample = SimpleNamespace(response="partial", metadata={})
@@ -55,6 +56,39 @@ class TestAbort:
         assert aborted_groups == [[sample]]
         assert sample.metadata["start_rollout_id"] == 17
         assert "Failed to abort worker at http://unresponsive: worker cannot answer" in caplog.text
+
+    async def test_vllm_engine_aborts_via_engine_api_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        args = Namespace(
+            partial_rollout=False,
+            sglang_router_ip="router",
+            sglang_router_port=30000,
+            rollout_engine="vllm",
+            sglang=SimpleNamespace(base_args={"api_key": "normal", "admin_api_key": "admin"}),
+        )
+        state = SimpleNamespace(args=args, aborted=False)
+        calls: list[tuple[str, str, str | None, str | None]] = []
+
+        class _FakeClient:
+            def __init__(self, engine_type: str, server_url: str, api_key: str | None, admin_api_key: str | None):
+                self._info = (engine_type, server_url, api_key, admin_api_key)
+
+            async def abort_all_requests(self) -> None:
+                calls.append(self._info)
+
+        async def fake_get(_url: str) -> dict[str, list[dict[str, str]]]:
+            return {"workers": [{"url": "http://vllm-0:8000"}]}
+
+        async def fake_agent_abort_hook(_hook_args: Namespace) -> None:
+            return None
+
+        monkeypatch.setattr(inference_rollout_train, "get", fake_get)
+        monkeypatch.setattr(inference_rollout_train, "make_engine_api_client", _FakeClient)
+        monkeypatch.setattr(inference_rollout_train, "call_agent_abort_hook", fake_agent_abort_hook)
+
+        aborted = await inference_rollout_train.abort(state, set(), rollout_id=3)
+
+        assert aborted == []
+        assert calls == [("vllm", "http://vllm-0:8000", "normal", "admin")]
 
 
 class TestGroupErrors:

@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 import orjson
 
+from miles.backends.vllm_utils.vllm_api_client import VllmApiClient
 from miles.utils.http_utils import GeneralHttpClientProvider
 
 logger = logging.getLogger(__name__)
@@ -43,14 +44,17 @@ def _compute_headers(api_key: str | None) -> dict[str, str]:
     }
 
 
-async def probe_server_healthy(server_url: str, api_key: str | None, timeout: float | httpx.Timeout = 5.0) -> bool:
+async def probe_server_healthy(
+    server_url: str,
+    api_key: str | None,
+    timeout: float | httpx.Timeout = 5.0,
+    *,
+    engine_type: str = "sglang",
+) -> bool:
     try:
-        response = await GeneralHttpClientProvider.client().get(
-            f"{server_url}/health_generate",
-            headers=_compute_headers(api_key),
-            timeout=timeout,
+        return await make_engine_api_client(engine_type, server_url=server_url, api_key=api_key).health_generate(
+            timeout=timeout
         )
-        return response.status_code == 200
     except (httpx.HTTPError, OSError):
         return False
 
@@ -173,7 +177,7 @@ class SGLangApiClient:
             return None
         return response.json()
 
-    async def health_generate(self, timeout: float = 5.0) -> bool:
+    async def health_generate(self, timeout: float | httpx.Timeout = 5.0) -> bool:
         """Run /health_generate on the underlying SGLang HTTP server.
 
         Args:
@@ -553,3 +557,16 @@ class SGLangApiClient:
         )
         response.raise_for_status()
         return response
+
+
+def make_engine_api_client(
+    engine_type: str,
+    server_url: str,
+    api_key: str | None = None,
+    admin_api_key: str | None = None,
+) -> SGLangApiClient | VllmApiClient:
+    if engine_type == "sglang":
+        return SGLangApiClient(server_url=server_url, api_key=api_key, admin_api_key=admin_api_key)
+    if engine_type == "vllm":
+        return VllmApiClient(server_url=server_url, api_key=api_key, admin_api_key=admin_api_key)
+    raise ValueError(f"Unsupported rollout engine_type: {engine_type!r}")

@@ -12,7 +12,11 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from sglang.srt.debug_utils.dumper import DumperConfig, _get_rank, dumper
+
+try:
+    from sglang.srt.debug_utils.dumper import DumperConfig, _get_rank, dumper
+except ImportError:
+    DumperConfig = _get_rank = dumper = None  # type: ignore[assignment,misc]
 
 from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils
 from miles.backends.training_utils.parallel import get_parallel_state
@@ -368,6 +372,8 @@ def _get_phase_override_configs(args: Namespace, phase: DumperPhase) -> dict[str
     raw = getattr(
         args, f"dumper_{phase.value}"
     )  # config-access-exempt: attribute selected at runtime from f'dumper_{phase.value}'
+    if not raw:
+        return {"enable": args.dumper_enable}
     return {"enable": args.dumper_enable, **DumperConfig._kv_pairs_to_dict(raw)}
 
 

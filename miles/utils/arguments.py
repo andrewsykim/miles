@@ -10,6 +10,7 @@ from typing import Any
 
 import yaml
 
+from miles import platforms
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.megatron_config import (
     ACTOR_ROLE,
@@ -506,10 +507,12 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
 
 
 _DEFAULT_GENERATE_FUNCTION_PATH = "miles.rollout.generate_hub.single_turn.generate"
+_VLLM_GENERATE_FUNCTION_PATH = "miles.rollout.generate_hub.vllm_single_turn.generate"
 # built-in generate functions that never read a sample's metadata["agent_config"]
 _GENERATE_FUNCTIONS_WITHOUT_AGENT_CONFIG = frozenset(
     {
         _DEFAULT_GENERATE_FUNCTION_PATH,
+        _VLLM_GENERATE_FUNCTION_PATH,
         "miles.rollout.generate_hub.multi_turn.generate",
         "miles.rollout.sglang_rollout.generate",
     }
@@ -1189,9 +1192,24 @@ def miles_validate_args(args):
         _apply_custom_config(args, yaml.safe_load(resolve_file_arg(args.custom_config_path)) or {})
 
     validate_length_penalty_args(args)
+    if args.rollout_engine == "vllm":
+        # vLLM does not pair with sgl-router: replace the default SGLANG router with MilesRouter,
+        # and default the generate function to vLLM's TITO endpoint when left unset.
+        if args.router in (RouterKind.SGLANG, RouterKind.SGLANG.value):
+            args.router = RouterKind.MILES
+        if args.custom_generate_function_path is None:
+            args.custom_generate_function_path = _VLLM_GENERATE_FUNCTION_PATH
+
     mode = args.update_weight_transfer_mode
-    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "http-lora"):
+    if mode not in ("broadcast", "broadcast_packed", "p2p", "disk-delta", "ici", "tpu-sync", "http-lora"):
         raise ValueError(f"Unknown --update-weight-transfer-mode {mode!r}")
+    modes = platforms.current_platform.weight_transfer_modes
+    if not args.debug_rollout_only and (
+        (modes is not None and (args.colocate or mode not in modes)) or (mode in ("ici", "tpu-sync") and modes is None)
+    ):
+        raise ValueError(
+            f"--update-weight-transfer-mode {mode!r} is not supported on {platforms.current_platform.device_type}"
+        )
     if mode == "broadcast_packed" and (args.train_backend != "megatron" or args.colocate):
         raise ValueError("broadcast_packed requires Megatron non-colocated weight transfer")
     # NCCL has no float8_e8m0fnu type; the packed mode sends the MXFP4 scales as raw bytes. It is the only

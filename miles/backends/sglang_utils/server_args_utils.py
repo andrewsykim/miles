@@ -1,7 +1,11 @@
 import argparse
 
-from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import get_device
+try:
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.utils import get_device
+except ImportError:
+    ServerArgs = None  # type: ignore[assignment,misc]
+    get_device = None  # type: ignore[assignment]
 
 from miles.utils.workers.argv_utils import render_cli_argv
 
@@ -19,7 +23,7 @@ def server_args_to_argv(server_args_dict: dict) -> list[str]:
     )
 
 
-def parse_server_args_argv(argv: list[str]) -> ServerArgs:
+def parse_server_args_argv(argv: list[str]) -> "ServerArgs":
     return ServerArgs.from_cli_args(_make_cli_parser().parse_args(argv))
 
 
