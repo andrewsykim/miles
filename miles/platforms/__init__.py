@@ -6,14 +6,29 @@ Everything `torch.accelerator` covers (synchronize, empty_cache, memory stats, t
 
 import functools
 import os
+from collections.abc import Callable, Sequence
+from typing import Any
 
-import torch
+if os.environ.get("MILES_ACCELERATOR") == "tpu":
+    from miles.utils.tpu_env import prepare_subhost_process_env
+
+    prepare_subhost_process_env()
+
+import torch  # noqa: E402
+
+from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST  # noqa: E402
 
 
 class Platform:
     """CUDA, and the base other platforms override: every method is the call main makes on CUDA."""
 
     device_type = "cuda"
+    ray_accelerator_resource: str = "GPU"
+    default_attn_implementation: str = "flash_attention_2"
+    supports_pin_memory: bool = True
+    separate_role_placement_groups: bool = False
+    ray_assigns_device_ids: bool = True
+    noset_visible_devices_env_vars: dict[str, str] = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST}
     # the torch.compile backend for model code
     compile_backend = "inductor"
     # Triton kernels (e.g. --log-probs-backend fused) run here
@@ -64,6 +79,46 @@ class Platform:
     def optimization_barrier(self, tensor: torch.Tensor) -> torch.Tensor:
         """Keep the compiler from fusing producer/consumer layouts across `tensor` where needed."""
         return tensor
+
+    def ray_actor_accelerator_options(self, num_devices: float, *, claim_whole_device: bool = False) -> dict[str, Any]:
+        return {"num_gpus": num_devices}
+
+    def create_placement_group_bundles(
+        self,
+        *,
+        role: str,
+        num_devices: int,
+        devices_per_node: int,
+        allocated_slices: dict[str, int],
+        ray_nodes: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, float]], str]:
+        return [{self.ray_accelerator_resource: 1, "CPU": 1} for _ in range(num_devices)], "PACK"
+
+    def local_device_id(
+        self, *, worker_in_pod_index: int | None, ray_device_ids: Callable[[], Sequence[int | str]]
+    ) -> int:
+        if worker_in_pod_index is not None:
+            return worker_in_pod_index
+        ray_id = ray_device_ids()[0]
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
+        return cvd.split(",").index(str(ray_id)) if cvd else ray_id
+
+    def worker_distributed_env_vars(
+        self,
+        *,
+        bundle_node_ips: list[str],
+        local_rank: int,
+        world_size: int,
+        local_world_size: int,
+        devices_per_node: int,
+        subhost_offset: int = 0,
+    ) -> dict[str, str]:
+        return {}
+
+    def rollout_worker_env_vars(
+        self, *, bundle_node_ips: list[str], tp_size: int, devices_per_node: int, subhost_offset: int = 0
+    ) -> dict[str, str]:
+        return {}
 
 
 def _select_platform() -> Platform:

@@ -8,6 +8,7 @@ import ray
 from ray.util.placement_group import PlacementGroup, placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from miles import platforms
 from miles.backends.megatron_utils.megatron_config import MegatronTrainerConfig
 from miles.backends.training_utils.checkpoint.tracker import read_checkpoint_tracker_iteration
 from miles.ray.rollout.inference_controller import UpdatableEngines
@@ -58,7 +59,7 @@ from miles.utils.workers.worker_provider.static import wait_static_addrs_ready
 logger = logging.getLogger(__name__)
 
 
-@ray.remote(num_gpus=1)
+@ray.remote
 class InfoActor:
     def get_ip_and_gpu_id(self):
         return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
@@ -86,50 +87,109 @@ def sort_key(x):
 
 
 class PlacementGroupInfo(NamedTuple):
-    pg: PlacementGroup
+    pg: PlacementGroup | None
     pg_reordered_bundle_indices: list[int]
     pg_reordered_gpu_ids: list[int]
+    pg_reordered_node_ips: list[str] = []
+    devices_per_node: int = 0
 
 
-def _create_placement_group(num_gpus) -> PlacementGroupInfo:
-    """Create a placement group with the specified number of GPUs."""
+def _ray_nodes() -> list[dict]:
+    if not ray.is_initialized():
+        ray.init()
+    return ray.nodes()
+
+
+def _number_bundle_devices(
+    pg: PlacementGroup, num_bundles: int, *, ray_nodes: list[dict], next_device_by_node: dict[str, int]
+) -> list[tuple[int, str, int]]:
+    bundles_to_node_id = ray.util.placement_group_table(pg)["bundles_to_node_id"]
+    node_ips = {n["NodeID"]: n["NodeManagerAddress"] for n in ray_nodes if n.get("Alive", True)}
+    placements: list[tuple[int, str, int]] = []
+    for bundle_idx in range(num_bundles):
+        node_id = bundles_to_node_id[bundle_idx]
+        if node_id not in node_ips:
+            raise RuntimeError(f"bundle {bundle_idx} was placed on node {node_id!r}, which is not an alive Ray node")
+        device = next_device_by_node.get(node_id, 0)
+        next_device_by_node[node_id] = device + 1
+        placements.append((bundle_idx, node_ips[node_id], device))
+    return placements
+
+
+def _create_placement_group(
+    num_gpus,
+    *,
+    role: str = "shared",
+    devices_per_node: int = 0,
+    allocated_slices: dict[str, int] | None = None,
+    ray_nodes: list[dict] | None = None,
+    next_device_by_node: dict[str, int] | None = None,
+) -> PlacementGroupInfo:
+    """Create a placement group with the specified number of accelerators."""
     if num_gpus == 0:
-        return None, [], []
+        return PlacementGroupInfo(None, [], [])
 
-    bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
-    pg = placement_group(bundles, strategy="PACK")
+    platform = platforms.current_platform
+    nodes = ray_nodes if ray_nodes is not None else (_ray_nodes() if not platform.ray_assigns_device_ids else [])
+    bundles, strategy = platform.create_placement_group_bundles(
+        role=role,
+        num_devices=num_gpus,
+        devices_per_node=devices_per_node,
+        allocated_slices={} if allocated_slices is None else allocated_slices,
+        ray_nodes=nodes,
+    )
+    pg = placement_group(bundles, strategy=strategy)
     num_bundles = len(bundles)
 
     ray.get(pg.ready())
-    # use info actor to get the GPU id
-    info_actors = []
-    for i in range(num_bundles):
-        info_actors.append(
-            InfoActor.options(
-                scheduling_strategy=PlacementGroupSchedulingStrategy(
-                    placement_group=pg,
-                    placement_group_bundle_index=i,
-                )
-            ).remote()
+    if platform.ray_assigns_device_ids:
+        # use info actor to get the GPU id
+        info_actors = []
+        for i in range(num_bundles):
+            info_actors.append(
+                InfoActor.options(
+                    **platform.ray_actor_accelerator_options(1, claim_whole_device=True),
+                    scheduling_strategy=PlacementGroupSchedulingStrategy(
+                        placement_group=pg,
+                        placement_group_bundle_index=i,
+                    ),
+                ).remote()
+            )
+        gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
+        for actor in info_actors:
+            ray.kill(actor)
+        bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
+    else:
+        bundle_infos = _number_bundle_devices(
+            pg,
+            num_bundles,
+            ray_nodes=nodes,
+            next_device_by_node={} if next_device_by_node is None else next_device_by_node,
         )
-    gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
-    for actor in info_actors:
-        ray.kill(actor)
 
-    bundle_infos = [(i, gpu_ids[i][0], gpu_ids[i][1]) for i in range(num_bundles)]
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
-    # Map from logical index -> physical GPU ID
-    pg_reordered_gpu_ids = [gpu_ids[info[0]][1] for info in sorted_bundle_infos]
+    pg_reordered_node_ips = [info[1] for info in sorted_bundle_infos]
+    # Map from logical index -> physical accelerator ID
+    pg_reordered_gpu_ids = [info[2] for info in sorted_bundle_infos]
+    target_ips = set(pg_reordered_node_ips)
+    host_counts = [
+        int(n.get("Resources", {}).get(platform.ray_accelerator_resource, 0))
+        for n in nodes
+        if n.get("Alive", True) and n.get("NodeManagerAddress") in target_ips
+    ]
+    resolved_devices_per_node = max((c for c in host_counts if c > 0), default=devices_per_node)
 
     for i in range(num_bundles):
         actual_bundle_index = pg_reordered_bundle_indices[i]
         logger.info(
             f"  bundle {i:4}, actual_bundle_index: {actual_bundle_index:4}, "
-            f"node: {gpu_ids[actual_bundle_index][0]}, gpu: {gpu_ids[actual_bundle_index][1]}"
+            f"node: {pg_reordered_node_ips[i]}, gpu: {pg_reordered_gpu_ids[i]}"
         )
 
-    return PlacementGroupInfo(pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids)
+    return PlacementGroupInfo(
+        pg, pg_reordered_bundle_indices, pg_reordered_gpu_ids, pg_reordered_node_ips, resolved_devices_per_node
+    )
 
 
 def _get_placement_group_layout(args) -> tuple[int, int]:
@@ -160,15 +220,45 @@ def create_placement_groups(args) -> dict[str, PlacementGroupInfo]:
     """Create placement groups for actor and rollout engines."""
 
     num_gpus, rollout_offset = _get_placement_group_layout(args)
+    platform = platforms.current_platform
+    if platform.separate_role_placement_groups and not args.colocate:
+        actor_devices, rollout_devices = rollout_offset, num_gpus - rollout_offset
+        allocated_slices: dict[str, int] = {}
+        next_device_by_node: dict[str, int] = {}
+        ray_nodes = _ray_nodes() if num_gpus > 0 else []
+        actor_pg = _create_placement_group(
+            actor_devices,
+            role="actor",
+            devices_per_node=args.actor_num_gpus_per_node,
+            allocated_slices=allocated_slices,
+            ray_nodes=ray_nodes,
+            next_device_by_node=next_device_by_node,
+        )
+        rollout_pg = _create_placement_group(
+            rollout_devices,
+            role="rollout",
+            devices_per_node=args.num_gpus_per_node,
+            allocated_slices=allocated_slices,
+            ray_nodes=ray_nodes,
+            next_device_by_node=next_device_by_node,
+        )
+        ans = {"actor": actor_pg, "rollout": rollout_pg}
+        if args.use_critic:
+            ans["critic"] = ans["actor"]
+        return ans
 
     logger.info(f"Creating placement group with {num_gpus} GPUs...")
-    pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids = _create_placement_group(num_gpus)
-
-    rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
-    rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
+    actor_pg = _create_placement_group(num_gpus)
+    rollout_pg = PlacementGroupInfo(
+        actor_pg.pg,
+        actor_pg.pg_reordered_bundle_indices[rollout_offset:],
+        actor_pg.pg_reordered_gpu_ids[rollout_offset:],
+        actor_pg.pg_reordered_node_ips[rollout_offset:],
+        actor_pg.devices_per_node,
+    )
     ans = {
-        "actor": PlacementGroupInfo(pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids),
-        "rollout": PlacementGroupInfo(pg, rollout_pg_reordered_bundle_indices, rollout_pg_reordered_gpu_ids),
+        "actor": actor_pg,
+        "rollout": rollout_pg,
     }
     if args.use_critic:
         ans["critic"] = ans["actor"]

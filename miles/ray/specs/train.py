@@ -4,8 +4,8 @@ from typing import Any, ClassVar
 
 from typing_extensions import Self
 
+from miles import platforms
 from miles.backends.megatron_utils.megatron_config import ACTOR_ROLE, CRITIC_ROLE, MegatronTrainerConfig
-from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.utils.args.configs.backend_fields import RawTrainerBackendConfig
 from miles.utils.args.configs.scaling import ScalingConfig
 from miles.utils.args.runtime import TrainerConfig
@@ -218,7 +218,7 @@ def compute_trainer_env_vars(args, ctx: WorkerLaunchContext, *, fp8_scales: str)
         # DeepEP/NVSHMEM's internal NCCL conflicts with our NCCL and hangs under CUDA graphs.
         "NVSHMEM_DISABLE_NCCL": os.environ.get("NVSHMEM_DISABLE_NCCL", "1"),
         "NVTE_FP8_BLOCK_SCALING_FP32_SCALES": fp8_scales,
-        **{name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST},
+        **platforms.current_platform.noset_visible_devices_env_vars,
         **args.train_env_vars,
     }
 
