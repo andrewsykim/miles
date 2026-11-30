@@ -1,11 +1,15 @@
 import logging
 import os
+from collections import Counter
+from collections.abc import Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
+from miles import platforms
 from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
@@ -17,6 +21,7 @@ from miles.backends.training_utils.torch_native.step_runner import LinearStepRun
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
 from miles.utils.context_utils import with_defer
+from miles.utils.data import padded_token_count
 from miles.utils.distributed_utils import get_gloo_group
 from miles.utils.ft_utils.indep_dp import IndepDPInfo
 from miles.utils.profile_utils import TrainProfiler
@@ -38,6 +43,9 @@ logger = logging.getLogger(__name__)
 
 class FSDPTrainRayActor(TorchNativeTrainRayActor):
     backend_name = "fsdp"
+    _uses_4d_packed_mask: bool = False
+    _static_seq_len: int | None = None
+    _packed_mask_dtype: torch.dtype = torch.bfloat16
 
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
@@ -74,6 +82,10 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         if self.args.debug_rollout_only:
             return 0
 
+        if not platforms.current_platform.dynamic_shapes:
+            # A second length would otherwise make dynamo mark the dimension dynamic, which static-shape backends reject.
+            torch._dynamo.config.automatic_dynamic_shapes = False
+
         self.optimizer_cpu_offload = self.args.backend.optimizer_cpu_offload
         # argument parsing turns offload-train off: CPU offload already keeps the state on the host
         assert not (self.args.offload_train and self.optimizer_cpu_offload)
@@ -91,6 +103,12 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.arch_adapter = resolve_arch_adapter(self.hf_config)
         validate_hf_config(self.hf_config, verified=self.arch_adapter.verified, rank=dist.get_rank())
         self.precision_policy = self.arch_adapter.resolve_precision(default_precision_policy(args), args)
+        # sdpa/eager ignore FlashAttention's cu_seq_lens, so packed thd rows get an explicit block-causal mask on
+        # every platform (CUDA included). This departs from the old attention_mask=None, which leaked attention
+        # across documents. The mask is O(T^2) per microbatch, e.g. 512 MB for 16k tokens in bf16.
+        self._uses_4d_packed_mask = args.backend.attn_implementation in ("sdpa", "eager") and args.qkv_format == "thd"
+        self._static_seq_len = resolve_static_seq_len(args)
+        self._packed_mask_dtype = self.precision_policy.autocast_dtype or self.precision_policy.param_dtype
 
         routing_replay.enable(args)
 
@@ -128,7 +146,9 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.model = model
 
         if args.backend.gradient_checkpointing:
-            self.model.gradient_checkpointing_enable()
+            # Non-reentrant recompute on every platform (CUDA included). It is the variant FSDP2 and torch.compile
+            # support, and it replaces HF's default reentrant checkpointing.
+            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
         if args.backend.optimizer == "adam":
             self.optimizer = torch.optim.AdamW(
@@ -283,12 +303,14 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         """
         from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
 
+        device = platforms.current_platform.current_device()
+        non_blocking = platforms.current_platform.supports_pin_memory
         # Rank 0: move with weights, others: allocate empty tensors on device
         if dist.get_rank() == 0:
-            model = model.to(device=torch.cuda.current_device(), non_blocking=True)
+            model = model.to(device=device, non_blocking=non_blocking)
         else:
             # to_empty creates tensors on device without initializing memory
-            model = model.to_empty(device=torch.cuda.current_device())
+            model = model.to_empty(device=device)
 
         is_cpu_offload = cpu_offload is not None
         options = StateDictOptions(full_state_dict=True, cpu_offload=is_cpu_offload, broadcast_from_rank0=True)
@@ -300,9 +322,8 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             dist.broadcast(buf, src=0)
 
         if is_cpu_offload:
-            model.to("cpu", non_blocking=True)
-            for buf in model.buffers():
-                buf.data = buf.data.to(torch.cuda.current_device())
+            model.to("cpu", non_blocking=non_blocking)
+            _rebind_buffers_to_device(model, device)
 
         return model
 
@@ -317,16 +338,16 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         if not self.optimizer_cpu_offload:
             self.model.cpu()
-            torch.cuda.empty_cache()
+            torch.accelerator.empty_cache()
             dist.barrier(group=get_gloo_group())
         self.ref_model.eval()
         try:
             yield
         finally:
-            torch.cuda.empty_cache()
+            torch.accelerator.empty_cache()
             dist.barrier(group=get_gloo_group())
             if not self.optimizer_cpu_offload:
-                self.model.cuda()
+                self.model.to(platforms.current_platform.current_device())
                 dist.barrier(group=get_gloo_group())
 
     def _logprob_forward(self, model: torch.nn.Module, batch: dict) -> torch.Tensor:
@@ -418,27 +439,177 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             raise NotImplementedError(f"Loading from checkpoint file {ref_load_path} not yet implemented")
 
     def _get_model_inputs_args(self, batch: dict) -> dict:
+        tokens = batch["tokens"]
+        position_ids = batch["position_ids"]
+
+        if self._static_seq_len is not None:
+            tokens, position_ids = pad_packed_inputs(tokens, position_ids, self._static_seq_len)
+
+        # PaddedRows keeps per-sample tensors on CPU so get_batch builds tokens/position_ids on CPU;
+        # move them to the accelerator once after any host-side static padding.
+        if self._static_seq_len is not None or self._uses_4d_packed_mask:
+            device = platforms.current_platform.current_device()
+            if tokens.device != device:
+                tokens = tokens.to(device)
+            if position_ids.device != device:
+                position_ids = position_ids.to(device)
+
+        attention_mask = None
+        if self._uses_4d_packed_mask:
+            attention_mask = build_packed_causal_mask(
+                batch["cu_seqlens_host"],
+                num_documents=len(batch["unconcat_tokens"]),
+                seq_len=tokens.shape[-1],
+                dtype=self._packed_mask_dtype,
+                device=tokens.device,
+            )
+
         model_args = {
-            "input_ids": batch["tokens"],
-            "position_ids": batch["position_ids"],
-            "attention_mask": None,
+            "input_ids": tokens,
+            "position_ids": position_ids,
+            "attention_mask": attention_mask,
             # the ref model would otherwise cache, and NemotronH's packed-document reset skips cached forwards
             "use_cache": False,
         }
 
-        model_args.update(
-            self.arch_adapter.packing_kwargs(
-                cu_seqlens=batch["cu_seqlens"],
-                cu_seqlens_host=batch["cu_seqlens_host"],
-                max_seqlen=batch["max_seqlen"],
-                num_documents=len(batch["unconcat_tokens"]),
+        if not self._uses_4d_packed_mask:
+            model_args.update(
+                self.arch_adapter.packing_kwargs(
+                    cu_seqlens=batch["cu_seqlens"],
+                    cu_seqlens_host=batch["cu_seqlens_host"],
+                    max_seqlen=batch["max_seqlen"],
+                    num_documents=len(batch["unconcat_tokens"]),
+                )
             )
-        )
 
         if batch.get("multimodal_train_inputs"):
             model_args.update(batch["multimodal_train_inputs"])
 
         return model_args
+
+
+def resolve_static_seq_len(args) -> int | None:
+    """Fixed padded sequence length on static-shape platforms; None on dynamic-shape platforms."""
+    if platforms.current_platform.dynamic_shapes:
+        return None
+    if not args.max_tokens_per_gpu or args.max_tokens_per_gpu <= 0:
+        raise ValueError(
+            f"Static-shape platform ({platforms.current_platform.device_type}) requires --max-tokens-per-gpu"
+        )
+    return padded_token_count(args.max_tokens_per_gpu, max(1, args.data_pad_size_multiplier or 1))
+
+
+def pad_packed_inputs(
+    tokens: torch.Tensor, position_ids: torch.Tensor, target_len: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cur_len = tokens.shape[-1]
+    if cur_len > target_len:
+        raise ValueError(f"packed microbatch of {cur_len} tokens exceeds static padded length {target_len}")
+    if cur_len == target_len:
+        return tokens, position_ids
+    extra = target_len - cur_len
+    return F.pad(tokens, (0, extra), value=0), F.pad(position_ids, (0, extra), value=0)
+
+
+def build_packed_causal_mask(
+    cu_seqlens_host: Sequence[int],
+    *,
+    num_documents: int,
+    seq_len: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    """4D additive block-causal mask ``[1, 1, seq_len, seq_len]``; pad tokens attend only to themselves."""
+    if num_documents < 0 or len(cu_seqlens_host) < num_documents + 1:
+        raise ValueError(f"cu_seqlens_host len {len(cu_seqlens_host)} does not cover num_documents={num_documents}")
+    real_end = cu_seqlens_host[num_documents] if num_documents > 0 else 0
+    if real_end > seq_len:
+        raise ValueError(f"packed document end {real_end} exceeds mask sequence length {seq_len}")
+    doc_ids = torch.empty(seq_len, dtype=torch.int32)
+    for i in range(num_documents):
+        doc_ids[cu_seqlens_host[i] : cu_seqlens_host[i + 1]] = i
+    if real_end < seq_len:
+        doc_ids[real_end:] = torch.arange(num_documents, num_documents + (seq_len - real_end), dtype=torch.int32)
+    doc_ids = doc_ids.to(device)
+    pos = torch.arange(seq_len, device=device, dtype=torch.int32)
+    allowed = (doc_ids[:, None] == doc_ids[None, :]) & (pos[:, None] >= pos[None, :])
+    zero = torch.zeros((), dtype=dtype, device=device)
+    masked = torch.full((), torch.finfo(dtype).min, dtype=dtype, device=device)
+    return torch.where(allowed, zero, masked).unsqueeze(0).unsqueeze(0)
+
+
+def _find_shared_state_ids(model: torch.nn.Module) -> tuple[set[int], set[int]]:
+    p_cnt: Counter[int] = Counter()
+    b_cnt: Counter[int] = Counter()
+    for mod in model.modules():
+        for p in mod._parameters.values():
+            if p is not None:
+                p_cnt[id(p)] += 1
+        for b in mod._buffers.values():
+            if b is not None:
+                b_cnt[id(b)] += 1
+    return {k for k, c in p_cnt.items() if c > 1}, {k for k, c in b_cnt.items() if c > 1}
+
+
+def _rebind_buffers_to_device(
+    model: torch.nn.Module,
+    device: torch.device,
+    *,
+    skip_meta: bool = False,
+    moved: dict[int, torch.Tensor] | None = None,
+    shared_ids: set[int] | None = None,
+    skip_module_ids: set[int] | None = None,
+) -> None:
+    """Rebind buffers onto ``device`` without ``.data =`` (unsupported across CPU/torch_tpu)."""
+    moved = {} if moved is None else moved
+    for mod in model.modules():
+        if skip_module_ids and id(mod) in skip_module_ids:
+            continue
+        for name, buf in list(mod._buffers.items()):
+            if buf is None or (skip_meta and buf.is_meta) or buf.device == device:
+                continue
+            bid = id(buf)
+            if shared_ids is None or bid in shared_ids:
+                mod._buffers[name] = moved.setdefault(bid, buf.to(device))
+            else:
+                mod._buffers[name] = buf.to(device)
+
+
+def _premove_states_fully_shard_cannot_move(
+    model: torch.nn.Module,
+    device: torch.device,
+    *,
+    moved_params: dict[int, torch.nn.Parameter] | None = None,
+    moved_buffers: dict[int, torch.Tensor] | None = None,
+    shared_param_ids: set[int] | None = None,
+    shared_buffer_ids: set[int] | None = None,
+    skip_module_ids: set[int] | None = None,
+) -> None:
+    """Pre-move CPU states on backends where ``fully_shard``'s ``.data =`` fails (torch_tpu); no-op on CUDA."""
+    if torch._has_compatible_shallow_copy_type(torch.empty(0), torch.empty(0, device=device)):
+        return
+    moved_params = {} if moved_params is None else moved_params
+    for mod in model.modules():
+        if skip_module_ids and id(mod) in skip_module_ids:
+            continue
+        for name, p in list(mod._parameters.items()):
+            if p is None or p.is_meta or p.device == device:
+                continue
+            pid = id(p)
+            if shared_param_ids is None or pid in shared_param_ids:
+                if pid not in moved_params:
+                    moved_params[pid] = torch.nn.Parameter(p.detach().to(device), requires_grad=p.requires_grad)
+                mod._parameters[name] = moved_params[pid]
+            else:
+                mod._parameters[name] = torch.nn.Parameter(p.detach().to(device), requires_grad=p.requires_grad)
+    _rebind_buffers_to_device(
+        model,
+        device,
+        skip_meta=True,
+        moved=moved_buffers,
+        shared_ids=shared_buffer_ids,
+        skip_module_ids=skip_module_ids,
+    )
 
 
 @torch.no_grad()
@@ -451,9 +622,11 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, *, args, param_dtype=None, 
 
     Ref: https://github.com/volcengine/verl/blob/main/verl/utils/fsdp_utils.py
     """
-    from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
+    from torch.distributed.fsdp import CPUOffloadPolicy, FSDPModule, MixedPrecisionPolicy, fully_shard
 
-    offload_policy = CPUOffloadPolicy() if cpu_offload else None
+    offload_policy = (
+        CPUOffloadPolicy(pin_memory=platforms.current_platform.supports_pin_memory) if cpu_offload else None
+    )
 
     layer_cls_to_wrap = model._no_split_modules
     assert len(layer_cls_to_wrap) > 0 and next(iter(layer_cls_to_wrap)) is not None
@@ -481,9 +654,24 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, *, args, param_dtype=None, 
         "mesh": mesh,
     }
 
-    # fully_shard each layer first, then the root model
-    for module in modules:
-        fully_shard(module, **fsdp_kwargs)
-    fully_shard(model, **fsdp_kwargs)
+    premove_device = platforms.current_platform.current_device() if torch.accelerator.is_available() else None
+    shared_p, shared_b = _find_shared_state_ids(model) if premove_device is not None else (set(), set())
+    premove_kw = dict(
+        moved_params={},
+        moved_buffers={},
+        shared_param_ids=shared_p,
+        shared_buffer_ids=shared_b,
+        skip_module_ids=set(),
+    )
+    for unit in (*modules, model):
+        if premove_device is not None:
+            _premove_states_fully_shard_cannot_move(unit, premove_device, **premove_kw)
+        fully_shard(unit, **fsdp_kwargs)
+        premove_kw["skip_module_ids"].update(id(m) for m in unit.modules())
+
+    if not platforms.current_platform.premul_sum_reduce:
+        for module in model.modules():
+            if isinstance(module, FSDPModule):
+                module.set_force_sum_reduction_for_comms(True)
 
     return model
