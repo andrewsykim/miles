@@ -121,13 +121,14 @@ def test_two_kuberay_slices_pin_actor_and_rollout_separately(monkeypatch):
     assert created[0].bundles == [{"CPU": 1, "TPU": 1, "tpu-group-0": 1e-4}] * 8
     assert created[1].bundles == [{"CPU": 1, "TPU": 1, "tpu-group-1": 1e-4}] * 8
     assert (pgs["actor"].pg_reordered_node_ips, pgs["actor"].pg_reordered_gpu_ids) == (
-        ["10.4.17.5"] * 8,
+        ("10.4.17.5",) * 8,
         list(range(8)),
     )
     assert (pgs["rollout"].pg_reordered_node_ips, pgs["rollout"].pg_reordered_gpu_ids) == (
-        ["10.4.17.6"] * 8,
+        ("10.4.17.6",) * 8,
         list(range(8)),
     )
+    assert PlacementGroupInfo(None, [], []).pg_reordered_node_ips == ()
 
 
 def test_two_kuberay_slices_pin_subhost_4_plus_4_to_distinct_slices(monkeypatch):
@@ -174,7 +175,7 @@ def test_multihost_slice_uses_pack_and_standalone_nodes_omit_slice_label(monkeyp
     pgs = create_placement_groups(_tpu_args(8, 8, actor_nodes=2))
     assert (created[0].strategy, created[1].strategy) == ("PACK", "STRICT_PACK")
     assert len(pgs["actor"].pg_reordered_node_ips) == 16
-    assert pgs["actor"].pg_reordered_node_ips == ["10.4.17.5"] * 8 + ["10.4.17.6"] * 8
+    assert pgs["actor"].pg_reordered_node_ips == ("10.4.17.5",) * 8 + ("10.4.17.6",) * 8
 
     standalone_nodes = [_node("standalone-0", "10.4.17.8", 8)]
     standalone_created = _install_fake_ray_for_pg(monkeypatch, standalone_nodes)
@@ -233,8 +234,8 @@ async def test_ray_worker_manager_tpu_resources_and_subhost_env(monkeypatch):
         command=lambda ctx: "echo launch",
     )
     pgs = {
-        "actor": PlacementGroupInfo("actor-pg", [0, 1, 2, 3], [0, 1, 2, 3], ["10.4.17.6"] * 4, 8),
-        "rollout": PlacementGroupInfo("rollout-pg", [0, 1, 2, 3], [4, 5, 6, 7], ["10.4.17.6"] * 4, 8),
+        "actor": PlacementGroupInfo("actor-pg", [0, 1, 2, 3], [0, 1, 2, 3], ("10.4.17.6",) * 4, 8),
+        "rollout": PlacementGroupInfo("rollout-pg", [0, 1, 2, 3], [4, 5, 6, 7], ("10.4.17.6",) * 4, 8),
     }
 
     await RayWorkerManager().init(
@@ -300,8 +301,8 @@ async def test_ray_worker_manager_tpu_full_slice_8_plus_8_env(monkeypatch):
         command=lambda ctx: "echo launch",
     )
     pgs = {
-        "actor": PlacementGroupInfo("actor-pg", list(range(8)), list(range(8)), ["10.4.10.6"] * 8, 8),
-        "rollout": PlacementGroupInfo("rollout-pg", list(range(8)), list(range(8)), ["10.4.3.6"] * 8, 8),
+        "actor": PlacementGroupInfo("actor-pg", list(range(8)), list(range(8)), ("10.4.10.6",) * 8, 8),
+        "rollout": PlacementGroupInfo("rollout-pg", list(range(8)), list(range(8)), ("10.4.3.6",) * 8, 8),
     }
 
     await RayWorkerManager().init(

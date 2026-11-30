@@ -49,9 +49,10 @@ from miles.rollout.base_types import GenerateFnInput
 from miles.rollout.generate_hub import vllm_single_turn
 from miles.rollout.inference_rollout.compatibility import load_generate_function
 from miles.router.backend import RouterKind
+from miles.utils import arguments as arguments_mod
 from miles.utils import dumper_utils
 from miles.utils.args.configs.rollout import RolloutRelatedConfig
-from miles.utils.arguments import _VLLM_GENERATE_FUNCTION_PATH, miles_validate_args
+from miles.utils.arguments import _VLLM_GENERATE_FUNCTION_PATH, miles_validate_args, parse_args_and_get_parser
 from miles.utils.chat_template_utils import deepseek, template
 from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.output_store import config as output_store_config
@@ -299,6 +300,99 @@ async def test_vllm_single_turn_generate_tito_and_errors(monkeypatch: pytest.Mon
         await vllm_single_turn.generate(
             GenerateFnInput(state=state, sample=Sample(index=1, prompt="hi"), sampling_params={}, evaluation=False)
         )
+
+
+async def test_vllm_single_turn_partial_rollout_resume_and_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Tok:
+        encode = staticmethod(lambda text, add_special_tokens=False: [10 + i for i in range(len(text.split()))])
+        decode = staticmethod(lambda ids, skip_special_tokens=False: " ".join(f"t{i}" for i in ids))
+
+    args = Namespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=8000,
+        router="miles",
+        sglang=SimpleNamespace(models=[], common_value=lambda _k: False),
+        rollout_max_response_len=6,
+        max_seq_len=None,
+        vllm_max_model_len=20,
+        multimodal_token_space_processing=False,
+        debug_rollout_only=False,
+        debug_skip_weight_update=False,
+        lora_rank=0,
+        lora_adapter_path=None,
+    )
+    responses = [
+        {
+            "prompt_token_ids": [10, 11],
+            "usage": {"prompt_tokens": 2},
+            "choices": [
+                {
+                    "finish_reason": "abort",
+                    "text": "part1 ",
+                    "token_ids": [101, 102],
+                    "logprobs": {"content": [{"token_id": 101, "logprob": -0.25}, {"token_id": 102, "logprob": -0.5}]},
+                    "weight_versions": [{"version": "1", "start": 0, "end": 2}],
+                }
+            ],
+        },
+        {
+            "prompt_token_ids": [10, 11, 101, 102],
+            "usage": {"prompt_tokens": 4},
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "text": "part2",
+                    "token_ids": [103, 104],
+                    "logprobs": {"content": [{"token_id": 103, "logprob": -0.1}, {"token_id": 104, "logprob": -0.2}]},
+                    "weight_versions": [{"version": "2", "start": 0, "end": 2}],
+                }
+            ],
+        },
+    ]
+    captured: list[dict] = []
+
+    async def _fake_post(_url, payload, headers=None):
+        captured.append(payload)
+        return responses[len(captured) - 1]
+
+    monkeypatch.setattr(vllm_single_turn, "post", _fake_post)
+    state = SimpleNamespace(args=args, tokenizer=_Tok(), processor=None)
+    sample = Sample(index=0, prompt="hello world")
+    caller_sp = {"max_new_tokens": 6, "temperature": 0.7}
+
+    await vllm_single_turn.generate(
+        GenerateFnInput(state=state, sample=sample, sampling_params=caller_sp, evaluation=False)
+    )
+    assert sample.status == Sample.Status.ABORTED and sample.response_length == 2
+    assert captured[0]["token_ids"] == [10, 11] and captured[0]["sampling_params"]["max_tokens"] == 6
+
+    await vllm_single_turn.generate(
+        GenerateFnInput(state=state, sample=sample, sampling_params=caller_sp, evaluation=False)
+    )
+    assert caller_sp == {"max_new_tokens": 6, "temperature": 0.7}
+    assert captured[1]["token_ids"] == [10, 11, 101, 102]
+    assert captured[1]["sampling_params"]["max_tokens"] == 4
+    assert sample.status == Sample.Status.COMPLETED
+    assert sample.tokens == [10, 11, 101, 102, 103, 104]
+    assert sample.response == "part1 part2" and sample.response_length == 4
+    assert sample.rollout_log_probs == [-0.25, -0.5, -0.1, -0.2]
+    sample.validate()
+    assert_samples_weight_version_sane(args, [sample])
+
+    exhausted = Sample(
+        index=1,
+        prompt="hello world",
+        tokens=[10, 11, 101, 102, 103, 104],
+        response="part1 part2",
+        response_length=4,
+        status=Sample.Status.ABORTED,
+    )
+    tight_sp = {"max_new_tokens": 4}
+    await vllm_single_turn.generate(
+        GenerateFnInput(state=state, sample=exhausted, sampling_params=tight_sp, evaluation=False)
+    )
+    assert exhausted.status == Sample.Status.TRUNCATED
+    assert len(captured) == 2 and tight_sp == {"max_new_tokens": 4}
 
 
 def test_receiver_sharding_and_install_weights() -> None:
@@ -574,3 +668,75 @@ def test_vllm_rollout_cli_args_and_transfer_mode_validation(monkeypatch: pytest.
         miles_validate_args(args)
     assert args.router is RouterKind.MILES
     assert args.custom_generate_function_path == _VLLM_GENERATE_FUNCTION_PATH
+
+
+@pytest.mark.parametrize(
+    ("extra_argv", "exc_type", "match"),
+    [
+        (["--train-backend", "torchtitan", "--seq-length", "2048"], AssertionError, "FSDP trainer only"),
+        (["--rollout-engine", "sglang"], AssertionError, "--rollout-engine vllm"),
+        (["--colocate"], ValueError, "not supported"),
+        (["--prefill-num-servers", "1"], AssertionError, "prefill/decode"),
+        (["--lora-rank", "8"], AssertionError, "LoRA"),
+        (["--use-tis"], ValueError, "--use-tis"),
+    ],
+)
+def test_tpu_sync_startup_validation_rejects_unsupported_combinations(
+    monkeypatch: pytest.MonkeyPatch, extra_argv: list[str], exc_type: type[Exception], match: str
+) -> None:
+    monkeypatch.setattr(platforms.current_platform, "weight_transfer_modes", frozenset({"ici", "tpu-sync"}))
+    monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", False)
+    monkeypatch.setattr(platforms.current_platform, "device_type", "tpu")
+    monkeypatch.setattr(
+        arguments_mod,
+        "load_hf_config",
+        lambda *_a, **_kw: SimpleNamespace(num_hidden_layers=28, get_text_config=lambda: SimpleNamespace()),
+    )
+
+    base_argv = [
+        "train.py",
+        "--hf-checkpoint",
+        "/fake/Qwen3-0.6B",
+        "--prompt-data",
+        "/fake/train.parquet",
+        "--rollout-engine",
+        "vllm",
+        "--rollout-num-gpus",
+        "4",
+        "--rollout-num-gpus-per-engine",
+        "4",
+        "--update-weight-transfer-mode",
+        "tpu-sync",
+        "--train-backend",
+        "fsdp",
+        "--distributed-backend",
+        "tpu_dist",
+        "--num-rollout",
+        "2",
+        "--rollout-batch-size",
+        "8",
+        "--n-samples-per-prompt",
+        "4",
+        "--rollout-max-response-len",
+        "1024",
+        "--global-batch-size",
+        "32",
+        "--advantage-estimator",
+        "grpo",
+        "--use-dynamic-batch-size",
+        "--max-tokens-per-gpu",
+        "2048",
+        "--actor-num-nodes",
+        "1",
+        "--actor-num-gpus-per-node",
+        "4",
+        "--num-gpus-per-node",
+        "8",
+    ]
+    monkeypatch.setattr(sys, "argv", base_argv)
+    parsed, _ = parse_args_and_get_parser()
+    assert parsed.update_weight_transfer_mode == "tpu-sync" and parsed.rollout_engine == "vllm"
+
+    monkeypatch.setattr(sys, "argv", [*base_argv, *extra_argv])
+    with pytest.raises(exc_type, match=match):
+        parse_args_and_get_parser()

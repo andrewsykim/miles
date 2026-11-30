@@ -90,7 +90,7 @@ class PlacementGroupInfo(NamedTuple):
     pg: PlacementGroup | None
     pg_reordered_bundle_indices: list[int]
     pg_reordered_gpu_ids: list[int]
-    pg_reordered_node_ips: list[str] = []
+    pg_reordered_node_ips: tuple[str, ...] = ()
     devices_per_node: int = 0
 
 
@@ -169,7 +169,7 @@ def _create_placement_group(
 
     sorted_bundle_infos = sorted(bundle_infos, key=sort_key)
     pg_reordered_bundle_indices = [info[0] for info in sorted_bundle_infos]
-    pg_reordered_node_ips = [info[1] for info in sorted_bundle_infos]
+    pg_reordered_node_ips = tuple(info[1] for info in sorted_bundle_infos)
     # Map from logical index -> physical accelerator ID
     pg_reordered_gpu_ids = [info[2] for info in sorted_bundle_infos]
     target_ips = set(pg_reordered_node_ips)

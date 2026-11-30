@@ -55,7 +55,9 @@ _PADDED_ROWS_ADVANTAGE_ESTIMATORS = ("grpo", "reinforce_plus_plus", "reinforce_p
 # trainer all-gathers the logits of its CP ranks before the loss)
 _PADDED_ROWS_REQUIREMENTS: dict[str, Callable[[Namespace], bool]] = {
     "--qkv-format thd": lambda args: args.qkv_format == "thd",
-    "--pipeline-model-parallel-size 1": lambda args: args.pipeline_model_parallel_size == 1,
+    "--pipeline-model-parallel-size 1": lambda args: (
+        args.train_backend == "fsdp" or args.pipeline_model_parallel_size == 1
+    ),
     f"--advantage-estimator in {_PADDED_ROWS_ADVANTAGE_ESTIMATORS}": lambda args: args.advantage_estimator
     in _PADDED_ROWS_ADVANTAGE_ESTIMATORS,
 }

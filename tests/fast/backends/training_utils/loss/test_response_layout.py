@@ -390,7 +390,14 @@ def test_a_supported_run_and_every_dynamic_shape_run_pass_startup(static_shapes,
     with caplog.at_level(logging.WARNING, logger=response_layout.__name__):
         validate_response_layout_args(_startup_args())
         validate_response_layout_args(_startup_args(context_parallel_size=2))  # the loss sees all-gathered logits
+        fsdp_args = _startup_args(train_backend="fsdp")
+        delattr(fsdp_args, "pipeline_model_parallel_size")
+        validate_response_layout_args(fsdp_args)
         assert not caplog.records
+        fsdp_tis_args = _startup_args(train_backend="fsdp", use_tis=True)
+        delattr(fsdp_tis_args, "pipeline_model_parallel_size")
+        with pytest.raises(ValueError, match=re.escape("--use-tis")):
+            validate_response_layout_args(fsdp_tis_args)
         validate_response_layout_args(_startup_args(loss_type="sft_loss", use_tis=True))  # not on the layout
         assert "per-sample loss path" in caplog.text
         caplog.clear()

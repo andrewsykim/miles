@@ -165,9 +165,23 @@ async def generate(input: GenerateFnInput, url: str | None = None) -> GenerateFn
     assert sample.status in {Sample.Status.PENDING, Sample.Status.ABORTED}, f"{sample.status=}"
     url = url or f"http://{args.sglang_router_ip}:{args.sglang_router_port}/inference/v1/generate"
 
-    input_ids = _to_int_list(compute_prompt_ids_from_sample(input.state, sample))
+    sampling_params = dict(input.sampling_params)
+    if sample.response_length > 0:
+        input_ids = _to_int_list(sample.tokens)
+        base_max_new_tokens = sampling_params.get("max_new_tokens")
+        if base_max_new_tokens is None:
+            base_max_new_tokens = args.rollout_max_response_len
+        if base_max_new_tokens is not None:
+            remaining = base_max_new_tokens - sample.response_length
+            if remaining <= 0:
+                sample.status = Sample.Status.TRUNCATED
+                return GenerateFnOutput(samples=sample)
+            sampling_params["max_new_tokens"] = remaining
+    else:
+        input_ids = _to_int_list(compute_prompt_ids_from_sample(input.state, sample))
+
     payload, halt_status = build_vllm_generate_payload(
-        args, input_ids=input_ids, sampling_params=input.sampling_params, kv_cache_namespace=sample.kv_cache_namespace
+        args, input_ids=input_ids, sampling_params=sampling_params, kv_cache_namespace=sample.kv_cache_namespace
     )
     if payload is None:
         sample.status = halt_status
@@ -179,6 +193,6 @@ async def generate(input: GenerateFnInput, url: str | None = None) -> GenerateFn
         input_ids=input_ids,
         output=output,
         tokenizer=input.state.tokenizer,
-        skip_special_tokens=bool(input.sampling_params.get("skip_special_tokens", False)),
+        skip_special_tokens=bool(sampling_params.get("skip_special_tokens", False)),
     )
     return GenerateFnOutput(samples=sample)

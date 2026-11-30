@@ -377,9 +377,11 @@ def parse_args_and_get_parser(
         validate_torchtitan_args(args)
     else:
         from miles.backends.fsdp_utils.arguments import validate_hybrid_shard_args, validate_kernel_backend_args
+        from miles.backends.training_utils.loss.hub.response_layout import validate_response_layout_args
 
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
+        validate_response_layout_args(args)
 
     if backend != "megatron":
         training_backend_arg_names.update(
@@ -1721,6 +1723,15 @@ def miles_validate_args(args):
             f"ICI weight transfer of a MoE model needs --sglang-ep-size {args.rollout_num_gpus_per_engine} (one EP "
             f"rank per engine device), got {args.sglang_ep_size}; other expert splits would keep stale experts."
         )
+
+    if args.update_weight_transfer_mode == "tpu-sync":
+        assert args.train_backend == "fsdp", "tpu-sync weight transfer is implemented for the FSDP trainer only."
+        assert args.rollout_engine == "vllm", "tpu-sync weight transfer requires --rollout-engine vllm."
+        assert not args.colocate, "tpu-sync weight transfer requires non-colocated rollout engines."
+        assert (
+            args.prefill_num_servers is None
+        ), "tpu-sync weight transfer does not support prefill/decode disaggregation."
+        assert args.lora_rank <= 0, "LoRA weight sync is not supported for tpu-sync weight transfer."
 
     if args.update_weight_transfer_mode == "http-lora":
         assert is_lora_enabled(args) and not args.multi_lora, (
