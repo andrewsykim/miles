@@ -5,7 +5,6 @@ import torch
 from torch.distributed._functional_collectives import AsyncCollectiveTensor
 from torch.distributed.tensor import DTensor, Shard
 
-from miles import platforms
 from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
 from miles.backends.fsdp_utils.dtensor import gather_full_param
 from miles.backends.training_utils.weight_update.hf_weight_iterator import HfWeightIteratorBase
@@ -38,23 +37,6 @@ def _fsdp_dim0_block(param: torch.Tensor) -> tuple[int, int] | None:
     if count <= 1 or param.shape[0] % count or param.to_local().shape[0] != param.shape[0] // count:
         return None
     return count, param.device_mesh.get_local_rank()
-
-
-def _own_contiguous_on_device(tensor: torch.Tensor, device: torch.device, seen_ptrs: set[int]) -> torch.Tensor:
-    needs_clone = (
-        tensor._base is not None
-        or tensor.storage_offset() != 0
-        or tensor.untyped_storage().nbytes() != tensor.numel() * tensor.element_size()
-    )
-    tensor = tensor.detach()
-    if tensor.device != device:
-        tensor, needs_clone = tensor.to(device), False
-    if not tensor.is_contiguous():
-        tensor, needs_clone = tensor.contiguous(), False
-    if needs_clone or tensor.data_ptr() in seen_ptrs:
-        tensor = tensor.clone()
-    seen_ptrs.add(tensor.data_ptr())
-    return tensor
 
 
 class FSDPHfWeightIterator(HfWeightIteratorBase):
@@ -98,8 +80,6 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
 
     def iter_local_weights(self) -> Iterator[tuple[str, torch.Tensor, tuple[int, int] | None]]:
         """Yield ``(hf_name, local_tensor, dim0_shard)`` for resharding transfers (e.g. tpu-sync)."""
-        device = platforms.current_platform.current_device()
-        seen_ptrs: set[int] = set()
         state_dict = self.model.state_dict()
         tied_embed = state_dict.get(_TIED_EMBED_TOKENS)
         skip_tied_lm_head = (
@@ -118,18 +98,14 @@ class FSDPHfWeightIterator(HfWeightIteratorBase):
             expand = self._arch_adapter.param_transform(name, param)
             block = _fsdp_dim0_block(param) if expand is None else None
             if block is not None:
-                yield name, _own_contiguous_on_device(
-                    self._to_sync_dtype(name, param.to_local()), device, seen_ptrs
-                ), block
+                yield name, self._to_sync_dtype(name, param.to_local()).detach(), block
                 continue
             full = self._to_sync_dtype(name, gather_full_param(param))
             if expand is None:
-                yield name, _own_contiguous_on_device(full, device, seen_ptrs), None
+                yield name, full.detach(), None
             else:
                 for hf_name, tensor in expand(name, full, self.model):
-                    yield hf_name, _own_contiguous_on_device(
-                        self._to_sync_dtype(hf_name, tensor), device, seen_ptrs
-                    ), None
+                    yield hf_name, self._to_sync_dtype(hf_name, tensor).detach(), None
 
     def _to_sync_dtype(self, name: str, tensor: torch.Tensor) -> torch.Tensor:
         target = self._sync_dtypes.get(name)

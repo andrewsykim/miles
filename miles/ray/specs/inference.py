@@ -9,7 +9,7 @@ from miles.backends.sglang_utils.sglang_config import ModelConfig, ServerGroupCo
 from miles.backends.sglang_utils.sglang_engine import compute_engine_launch_cmd, compute_health_check_timeout_seconds
 from miles.backends.sglang_utils.sglang_scaling_config import ServerGroupScalingConfig
 from miles.backends.vllm_utils.launch_server import compute_vllm_launch_cmd
-from miles.platforms import current_platform
+from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.rollout.session.config import compute_session_server_config
 from miles.router.backend import make_router_backend
 from miles.utils.args.configs.scaling import ScalingConfig
@@ -471,8 +471,8 @@ def compute_inference_engine_env_vars(
     args, *, tp_size: int, pp_size: int, health_check_timeout_seconds: int
 ) -> dict[str, str]:
     if args.rollout_engine == "vllm":
-        return {**current_platform.noset_visible_devices_env_vars, "VLLM_SERVER_DEV_MODE": "1"}
-    env_vars = dict(current_platform.noset_visible_devices_env_vars) | {
+        return {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {"VLLM_SERVER_DEV_MODE": "1"}
+    env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
         key: os.environ.get(key, default_val)
         for key, default_val in {
             # DeepEP/NVSHMEM's internal NCCL conflicts with our NCCL and hangs under CUDA graphs.

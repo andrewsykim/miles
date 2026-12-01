@@ -58,8 +58,8 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --wandb-key 'frozen-wandb-api-key'
   --disable-wandb-random-suffix 
   --rollout-engine vllm
-  --rollout-num-gpus 4
-  --rollout-num-gpus-per-engine 4
+  --rollout-num-gpus 8
+  --rollout-num-gpus-per-engine 8
   --vllm-max-model-len 2048
   --vllm-gpu-memory-utilization 0.7
   --vllm-max-num-seqs 64
@@ -70,6 +70,6 @@ export no_proxy=127.0.0.1 && export PYTHONUNBUFFERED=1 && ray job submit
   --use-dynamic-batch-size
   --max-tokens-per-gpu 2048
   --actor-num-nodes 1
-  --actor-num-gpus-per-node 4
+  --actor-num-gpus-per-node 8
   --num-gpus-per-node 8 
   --deploy-component all

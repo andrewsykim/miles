@@ -14,7 +14,6 @@ from tests.fast.utils.workers.fake_specs import FakeCommandSpec, FakeServeSpec
 from miles import platforms
 from miles.ray import placement_group as pg_mod
 from miles.ray.placement_group import PlacementGroupInfo, create_placement_groups
-from miles.utils import tpu_env
 from miles.utils.workers import ray_worker_manager
 from miles.utils.workers.ray_worker_manager import RayWorkerManager
 from miles.utils.workers.types import WorkerCommBackend
@@ -120,47 +119,21 @@ def test_two_kuberay_slices_pin_actor_and_rollout_separately(monkeypatch):
     assert (created[0].strategy, created[1].strategy) == ("STRICT_PACK", "STRICT_PACK")
     assert created[0].bundles == [{"CPU": 1, "TPU": 1, "tpu-group-0": 1e-4}] * 8
     assert created[1].bundles == [{"CPU": 1, "TPU": 1, "tpu-group-1": 1e-4}] * 8
-    assert (pgs["actor"].pg_reordered_node_ips, pgs["actor"].pg_reordered_gpu_ids) == (
-        ("10.4.17.5",) * 8,
-        list(range(8)),
-    )
-    assert (pgs["rollout"].pg_reordered_node_ips, pgs["rollout"].pg_reordered_gpu_ids) == (
-        ("10.4.17.6",) * 8,
-        list(range(8)),
-    )
-    assert PlacementGroupInfo(None, [], []).pg_reordered_node_ips == ()
+    assert (created[0].node_ids, pgs["actor"].pg_reordered_gpu_ids) == (["node-0"] * 8, list(range(8)))
+    assert (created[1].node_ids, pgs["rollout"].pg_reordered_gpu_ids) == (["node-1"] * 8, list(range(8)))
 
 
-def test_two_kuberay_slices_pin_subhost_4_plus_4_to_distinct_slices(monkeypatch):
-    _load_tpu_platform(monkeypatch)
-    nodes = [
-        _node("head", "10.4.2.9", 0),
-        _node("node-0", "10.4.10.6", 8, "tpu-group-0"),
-        _node("node-1", "10.4.3.6", 8, "tpu-group-1"),
-    ]
-    created = _install_fake_ray_for_pg(monkeypatch, nodes)
-
-    pgs = create_placement_groups(_tpu_args(4, 4))
-
-    assert len(created) == 2
-    assert created[0].bundles == [{"CPU": 1, "TPU": 1, "tpu-group-0": 1e-4}] * 4
-    assert created[1].bundles == [{"CPU": 1, "TPU": 1, "tpu-group-1": 1e-4}] * 4
-    assert (pgs["actor"].devices_per_node, pgs["actor"].pg_reordered_gpu_ids) == (8, [0, 1, 2, 3])
-    assert (pgs["rollout"].devices_per_node, pgs["rollout"].pg_reordered_gpu_ids) == (8, [0, 1, 2, 3])
-
-
-def test_single_slice_subhost_fallback_and_capacity_error(monkeypatch):
+def test_single_slice_insufficient_capacity_raises(monkeypatch):
     _load_tpu_platform(monkeypatch)
     nodes = [_node("head", "10.4.2.9", 0), _node("node-1", "10.4.17.6", 8, "tpu-group-1")]
-    _install_fake_ray_for_pg(monkeypatch, nodes)
-
-    pgs = create_placement_groups(_tpu_args(4, 4))
-    assert (pgs["actor"].devices_per_node, pgs["actor"].pg_reordered_gpu_ids) == (8, [0, 1, 2, 3])
-    assert (pgs["rollout"].devices_per_node, pgs["rollout"].pg_reordered_gpu_ids) == (8, [4, 5, 6, 7])
 
     _install_fake_ray_for_pg(monkeypatch, nodes)
     with pytest.raises(RuntimeError, match="Insufficient TPU slice capacity"):
         create_placement_groups(_tpu_args(8, 8))
+
+    _install_fake_ray_for_pg(monkeypatch, nodes)
+    with pytest.raises(RuntimeError, match="Insufficient TPU slice capacity"):
+        create_placement_groups(_tpu_args(4, 4))
 
 
 def test_multihost_slice_uses_pack_and_standalone_nodes_omit_slice_label(monkeypatch):
@@ -174,14 +147,14 @@ def test_multihost_slice_uses_pack_and_standalone_nodes_omit_slice_label(monkeyp
 
     pgs = create_placement_groups(_tpu_args(8, 8, actor_nodes=2))
     assert (created[0].strategy, created[1].strategy) == ("PACK", "STRICT_PACK")
-    assert len(pgs["actor"].pg_reordered_node_ips) == 16
-    assert pgs["actor"].pg_reordered_node_ips == ("10.4.17.5",) * 8 + ("10.4.17.6",) * 8
+    assert created[0].node_ids == ["node-0"] * 8 + ["node-1"] * 8
+    assert pgs["actor"].pg_reordered_gpu_ids == list(range(8)) * 2
 
-    standalone_nodes = [_node("standalone-0", "10.4.17.8", 8)]
+    standalone_nodes = [_node("standalone-0", "10.4.17.8", 8), _node("standalone-1", "10.4.17.9", 8)]
     standalone_created = _install_fake_ray_for_pg(monkeypatch, standalone_nodes)
-    create_placement_groups(_tpu_args(4, 4))
-    assert standalone_created[0].bundles == [{"CPU": 1, "TPU": 1}] * 4
-    assert standalone_created[1].bundles == [{"CPU": 1, "TPU": 1}] * 4
+    create_placement_groups(_tpu_args(8, 8))
+    assert standalone_created[0].bundles == [{"CPU": 1, "TPU": 1}] * 8
+    assert standalone_created[1].bundles == [{"CPU": 1, "TPU": 1}] * 8
 
 
 def test_colocate_on_tpu_shares_one_placement_group(monkeypatch):
@@ -197,78 +170,9 @@ def test_colocate_on_tpu_shares_one_placement_group(monkeypatch):
     assert pgs["rollout"].pg_reordered_gpu_ids == list(range(8))
 
 
-async def test_ray_worker_manager_tpu_resources_and_subhost_env(monkeypatch):
+async def test_ray_worker_manager_tpu_resources_and_accelerator_propagation(monkeypatch):
     _load_tpu_platform(monkeypatch)
     monkeypatch.setenv("MILES_ACCELERATOR", "tpu")
-    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
-    monkeypatch.delenv("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", raising=False)
-
-    cluster = FakeRayCluster()
-    monkeypatch.setattr(ray_worker_manager, "ray", FakeRayModule(cluster=cluster))
-
-    trainer_spec = FakeServeSpec(
-        name="trainer-engine-actor",
-        worker_class="tests.fast.utils.workers.fake_specs.FakeServeSpec",
-        fixed_scheduling=SchedulingSpec(
-            num_cells=1,
-            num_workers_per_cell=4,
-            num_gpus_per_worker=0.4,
-            num_cpus_per_worker=0.4,
-            num_gpu_slots_per_worker=1,
-            num_gpus_per_node=4,
-            pg_name="actor",
-        ),
-    )
-    rollout_spec = FakeCommandSpec(
-        name="inference-engine-all-0-0",
-        port_infos=[PortInfo(name="primary", static_port=8000, allow_dynamic=True)],
-        fixed_scheduling=SchedulingSpec(
-            num_cells=1,
-            num_workers_per_cell=1,
-            num_gpus_per_worker=0.2,
-            num_cpus_per_worker=0.2,
-            num_gpu_slots_per_worker=4,
-            num_gpus_per_node=8,
-            pg_name="rollout",
-        ),
-        command=lambda ctx: "echo launch",
-    )
-    pgs = {
-        "actor": PlacementGroupInfo("actor-pg", [0, 1, 2, 3], [0, 1, 2, 3], ("10.4.17.6",) * 4, 8),
-        "rollout": PlacementGroupInfo("rollout-pg", [0, 1, 2, 3], [4, 5, 6, 7], ("10.4.17.6",) * 4, 8),
-    }
-
-    await RayWorkerManager().init(
-        worker_manager_args(), [trainer_spec, rollout_spec], pgs, comm_backend=WorkerCommBackend.RAY
-    )
-
-    assert len(cluster.handles) == 5
-    for rank, handle in enumerate(cluster.handles[:4]):
-        assert "num_gpus" not in handle.options and handle.options["resources"] == {"TPU": 1}
-        env = handle.options["runtime_env"]["env_vars"]
-        assert (env["MILES_ACCELERATOR"], env["TORCH_TPU_TOPOLOGY"], env[tpu_env.SLOT_DEVICE_ENV_VAR]) == (
-            "tpu",
-            "1,2,1,2",
-            str(rank),
-        )
-        assert env[tpu_env.POP_WEBHOOK_ENV_VAR] == "1"
-
-    rollout_handle = cluster.handles[4]
-    assert "num_gpus" not in rollout_handle.options and "resources" not in rollout_handle.options
-    renv = rollout_handle.options["runtime_env"]["env_vars"]
-    assert (
-        renv["MILES_ACCELERATOR"],
-        renv[tpu_env.SUBHOST_LOCAL_RANK_OFFSET_ENV_VAR],
-        renv[tpu_env.SUBHOST_PORT_BASE_ENV_VAR],
-        renv["VLLM_CACHE_ROOT"],
-    ) == ("tpu", "4", "21080", "/tmp/vllm_cache_tp4_off4")
-
-
-async def test_ray_worker_manager_tpu_full_slice_8_plus_8_env(monkeypatch):
-    _load_tpu_platform(monkeypatch)
-    monkeypatch.setenv("MILES_ACCELERATOR", "tpu")
-    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
-    monkeypatch.setenv("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", "/data/cache")
 
     cluster = FakeRayCluster()
     monkeypatch.setattr(ray_worker_manager, "ray", FakeRayModule(cluster=cluster))
@@ -301,8 +205,8 @@ async def test_ray_worker_manager_tpu_full_slice_8_plus_8_env(monkeypatch):
         command=lambda ctx: "echo launch",
     )
     pgs = {
-        "actor": PlacementGroupInfo("actor-pg", list(range(8)), list(range(8)), ("10.4.10.6",) * 8, 8),
-        "rollout": PlacementGroupInfo("rollout-pg", list(range(8)), list(range(8)), ("10.4.3.6",) * 8, 8),
+        "actor": PlacementGroupInfo("actor-pg", list(range(8)), list(range(8))),
+        "rollout": PlacementGroupInfo("rollout-pg", list(range(8)), list(range(8))),
     }
 
     await RayWorkerManager().init(
@@ -310,30 +214,13 @@ async def test_ray_worker_manager_tpu_full_slice_8_plus_8_env(monkeypatch):
     )
 
     assert len(cluster.handles) == 9
-    for rank, handle in enumerate(cluster.handles[:8]):
+    for handle in cluster.handles[:8]:
         assert "num_gpus" not in handle.options and handle.options["resources"] == {"TPU": 1}
-        env = handle.options["runtime_env"]["env_vars"]
-        assert (
-            env["TORCH_TPU_TOPOLOGY"],
-            env["LOCAL_RANK"],
-            env["LOCAL_WORLD_SIZE"],
-            env["TPU_WORKER_HOSTNAMES"],
-        ) == (
-            "2,2,1,2",
-            str(rank),
-            "8",
-            "10.4.10.6",
-        )
-        assert env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] == "/data/cache/trainer_w8_off0/tpu_tier3"
-        assert tpu_env.POP_WEBHOOK_ENV_VAR not in env
+        assert handle.options["runtime_env"]["env_vars"]["MILES_ACCELERATOR"] == "tpu"
 
-    renv = cluster.handles[8].options["runtime_env"]["env_vars"]
-    assert (renv["TORCH_TPU_TOPOLOGY"], renv["TPU_MULTIHOST_BACKEND"], renv["VLLM_CACHE_ROOT"]) == (
-        "2,2,1,2",
-        "mp",
-        "/data/cache/rollout_tp8_off0/vllm_cache",
-    )
-    assert tpu_env.POP_WEBHOOK_ENV_VAR not in renv
+    rollout_handle = cluster.handles[8]
+    assert "num_gpus" not in rollout_handle.options and "resources" not in rollout_handle.options
+    assert rollout_handle.options["runtime_env"]["env_vars"]["MILES_ACCELERATOR"] == "tpu"
 
 
 async def test_ray_worker_manager_launch_forwards_miles_accelerator(monkeypatch):

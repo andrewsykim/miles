@@ -14,7 +14,6 @@ from miles.backends.training_utils.parallel import ParallelState
 from miles.backends.training_utils.weight_update.hf_weight_iterator import WeightUpdatePlacement
 from miles.backends.training_utils.weight_update.protocol import WeightTransferProtocol
 from miles.backends.training_utils.weight_update.rollout_cell_updater import create_rollout_cell_updaters
-from miles.backends.training_utils.weight_update.session import check_weight_sync_results
 from miles.platforms import current_platform
 from miles.utils import async_utils
 from miles.utils.distributed_utils import get_gloo_group
@@ -86,12 +85,16 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
     def transfer(self, hf_weight_iterator) -> None:
         try:
             local_weights: list[_LocalWeight] = []
-            with _fail_on_every_rank("[tpu-sync] check local weights"):
-                local_weights = list(hf_weight_iterator.iter_local_weights())
+            with _fail_on_every_rank("[tpu-sync] prepare local weights"):
+                device = current_platform.current_device() if torch.accelerator.is_available() else None
                 expected_block = (dist.get_world_size(), dist.get_rank())
                 seen_ptrs: set[int] = set()
-                for name, tensor, block in local_weights:
-                    _check_bound_tensor(name, tensor, block, seen_ptrs=seen_ptrs, expected_block=expected_block)
+                for name, tensor, block in hf_weight_iterator.iter_local_weights():
+                    assert block is None or (tensor.ndim >= 2 and block == expected_block), (
+                        f"[tpu-sync] {name!r} incompatible shard block={block} for shape={tuple(tensor.shape)} "
+                        f"(expected {expected_block})"
+                    )
+                    local_weights.append((name, _own_contiguous_on_device(tensor, device, seen_ptrs), block))
             self._ensure_controller()
             with _fail_on_every_rank("[tpu-sync] bind weights"):
                 if torch.accelerator.is_available():
@@ -200,16 +203,19 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         if self._registered_receiver_spec != receiver_spec:
             futures = [
                 u.submit_client_call(
-                    "init_tpu_sync_receiver",
-                    controller_address=self._controller_address,
-                    job_name=self._engine_job_names[u.cell_id],
-                    weight_shapes=weight_shapes,
-                    weight_dtypes=weight_dtypes,
-                    parallelism=_PARALLELISM,
+                    "collective_rpc",
+                    method="init_tpu_sync_on_worker",
+                    kwargs={
+                        "controller_address": self._controller_address,
+                        "job_name": self._engine_job_names[u.cell_id],
+                        "weight_shapes": weight_shapes,
+                        "weight_dtypes": weight_dtypes,
+                        "parallelism": _PARALLELISM,
+                    },
                 )
                 for u in updaters
             ]
-            check_weight_sync_results(async_utils.wait_futures(futures), is_lora=False)
+            async_utils.wait_futures(futures)
             self._registered_receiver_spec = receiver_spec
             updaters = [u for u in updaters if not u.is_errored]
             if not updaters:
@@ -243,32 +249,27 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             async_utils.run(asyncio.wait_for(transfer.wait(), timeout=timeout))
         except TimeoutError as err:
             raise TimeoutError(f"[tpu-sync] transfer {req_id!r} timed out after {timeout}s") from err
-        check_weight_sync_results(
-            async_utils.wait_futures([u.submit_client_call("install_tpu_sync_weights") for u in updaters]),
-            is_lora=False,
+        async_utils.wait_futures(
+            [u.submit_client_call("collective_rpc", method="install_tpu_sync_weights") for u in updaters]
         )
 
 
-def _check_bound_tensor(
-    name: str,
-    tensor: torch.Tensor,
-    block: tuple[int, int] | None,
-    *,
-    seen_ptrs: set[int],
-    expected_block: tuple[int, int],
-) -> None:
-    assert not (tensor.ndim < 2 and block is not None), f"[tpu-sync] 1D tensor {name!r} must be whole (block={block})"
-    assert block is None or block == expected_block, f"[tpu-sync] {name!r} block {block} != {expected_block}"
-    if torch.accelerator.is_available():
-        assert tensor.device.type == current_platform.device_type, f"[tpu-sync] {name!r} on {tensor.device}"
-    assert tensor.is_contiguous(), f"[tpu-sync] {name!r} is not contiguous"
-    assert (
-        tensor._base is None
-        and tensor.storage_offset() == 0
-        and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
-    ), f"[tpu-sync] {name!r} is a view; bound buffers must own storage"
-    assert tensor.data_ptr() not in seen_ptrs, f"[tpu-sync] {name!r} aliases another bound tensor"
+def _own_contiguous_on_device(tensor: torch.Tensor, device: torch.device | None, seen_ptrs: set[int]) -> torch.Tensor:
+    """Return a detached, contiguous, storage-owning tensor with a unique data_ptr for Raiden binding."""
+    needs_clone = (
+        tensor._base is not None
+        or tensor.storage_offset() != 0
+        or tensor.untyped_storage().nbytes() != tensor.numel() * tensor.element_size()
+    )
+    tensor = tensor.detach()
+    if device is not None and tensor.device != device:
+        tensor, needs_clone = tensor.to(device), False
+    if not tensor.is_contiguous():
+        tensor, needs_clone = tensor.contiguous(), False
+    if needs_clone or tensor.data_ptr() in seen_ptrs:
+        tensor = tensor.clone()
     seen_ptrs.add(tensor.data_ptr())
+    return tensor
 
 
 def _trainer_variable(index: int, name: str, tensor: torch.Tensor, block: tuple[int, int] | None):

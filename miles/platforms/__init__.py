@@ -9,14 +9,7 @@ import os
 from collections.abc import Callable, Sequence
 from typing import Any
 
-if os.environ.get("MILES_ACCELERATOR") == "tpu":
-    from miles.utils.tpu_env import prepare_subhost_process_env
-
-    prepare_subhost_process_env()
-
-import torch  # noqa: E402
-
-from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST  # noqa: E402
+import torch
 
 
 class Platform:
@@ -28,7 +21,6 @@ class Platform:
     supports_pin_memory: bool = True
     separate_role_placement_groups: bool = False
     ray_assigns_device_ids: bool = True
-    noset_visible_devices_env_vars: dict[str, str] = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST}
     # the torch.compile backend for model code
     compile_backend = "inductor"
     # Triton kernels (e.g. --log-probs-backend fused) run here
@@ -88,7 +80,6 @@ class Platform:
         *,
         role: str,
         num_devices: int,
-        devices_per_node: int,
         allocated_slices: dict[str, int],
         ray_nodes: list[dict[str, Any]],
     ) -> tuple[list[dict[str, float]], str]:
@@ -102,23 +93,6 @@ class Platform:
         ray_id = ray_device_ids()[0]
         cvd = os.environ.get("CUDA_VISIBLE_DEVICES") or os.environ.get("HIP_VISIBLE_DEVICES")
         return cvd.split(",").index(str(ray_id)) if cvd else ray_id
-
-    def worker_distributed_env_vars(
-        self,
-        *,
-        bundle_node_ips: list[str],
-        local_rank: int,
-        world_size: int,
-        local_world_size: int,
-        devices_per_node: int,
-        subhost_offset: int = 0,
-    ) -> dict[str, str]:
-        return {}
-
-    def rollout_worker_env_vars(
-        self, *, bundle_node_ips: list[str], tp_size: int, devices_per_node: int, subhost_offset: int = 0
-    ) -> dict[str, str]:
-        return {}
 
 
 def _select_platform() -> Platform:

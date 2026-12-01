@@ -60,14 +60,10 @@ weights host to host with `--update-weight-transfer-mode tpu-sync`.
 - **Head**: CPU pod running `train.py`, the Miles router, and the rollout controller (`MILES_ACCELERATOR=tpu`
   is safe without a TPU).
 - **TPU workers**: v7x `2x2x1` hosts (`google.com/tpu: 4`) started with `--resources='{"TPU": 8}'` and
-  KubeRay `tpu-group-<n>` labels; Miles pins trainer and engine placement groups to separate slices when available.
+  KubeRay `tpu-group-<n>` labels; Miles pins trainer and engine placement groups to separate full slices
+  (two `2x2x1` slices for the default 8+8 layout).
 - **Shared storage & image**: a volume mounted at the same path on every pod (e.g. GCS FUSE at `/data`),
   and an image with `torch_tpu`, `vllm-torchtpu`, `tpu-sync`, and Miles' Python dependencies.
-
-| Live 2x2x1 slices | Default 4+4 (`--num-trainer-devices 4 --rollout-num-devices 4`) | Full-slice 8+8 (`--num-trainer-devices 8 --rollout-num-devices 8`) |
-|---|---|---|
-| Two or more | trainer on devices 0-3 of one slice, engine on devices 0-3 of another | trainer on full slice A (0-7), engine(s) on full slice B (0-7) |
-| One | trainer on devices 0-3 (offset 0), engine on devices 4-7 (offset 4) | requires two slices |
 
 ### Submit a run
 
@@ -81,9 +77,8 @@ HEAD=$(kubectl get pod -l ray.io/cluster=<cluster>,ray.io/node-type=head -o name
 # stage excluding .git/caches; use a fresh path (e.g. tmp/miles-v2) when re-staging over GCS FUSE
 gcloud storage rsync -r -x '(^|.*/)(\.git|__pycache__|\.pytest_cache)(/|$)' . gs://<bucket>/tmp/miles
 kubectl exec -it "$HEAD" -c ray-head -- bash -c '
-  pip install --target /data/tmp/miles-pydeps --no-deps polars==1.42.1 polars-runtime-32==1.42.1 &&
   cd /data/tmp/miles &&
-  PYTHONPATH=.:/data/tmp/miles-pydeps${PYTHONPATH:+:$PYTHONPATH} MILES_SCRIPT_EXTERNAL_RAY=1 \
+  PYTHONPATH=.${PYTHONPATH:+:$PYTHONPATH} MILES_SCRIPT_EXTERNAL_RAY=1 \
     python3 scripts/tpu/run_qwen3_0_6b_kuberay.py train --compile-cache-dir /data/tmp/miles-cache'
 ```
 
@@ -94,8 +89,6 @@ kubectl exec -it "$HEAD" -c ray-head -- bash -c '
 - **`LIBTPU_INIT_ARGS`**: the launcher sets `--xla_tpu_bf16_emission_mode=PROMOTE_F32`,
   `--xla_tpu_use_enhanced_launch_barrier=false`, and `--xla_tpu_use_associative_scan_emitter=false`;
   keep all three if overriding `LIBTPU_INIT_ARGS`.
-- **Pod-wide GKE env**: Miles strips whole-host GKE TPU env vars inside each sub-host process before
-  `torch_tpu` initializes; do not try to clear them via Ray's `runtime_env`.
 - **Stopping & TPU counts**: stop runs with `ray job stop` (not `kill -9`, which can wedge VFIO devices),
   and never request fractional TPU quantities from Ray.
 

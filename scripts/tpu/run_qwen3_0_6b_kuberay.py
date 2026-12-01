@@ -5,7 +5,7 @@ MILES_SCRIPT_EXTERNAL_RAY=1 exported; see docs/hardware-platforms/google-tpus.md
 
 Args:
   --model-dir / --data-dir: directories holding Qwen3-0.6B / gsm8k on shared storage.
-  --compile-cache-dir: shared root for TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT (empty uses node-local /tmp).
+  --compile-cache-dir: shared root for TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT (empty uses default local cache).
   --devices-per-node: TPU TensorCores per host (8 for v7x 2x2x1: 4 chips x 2 TensorCores).
   --actor-num-nodes / --num-trainer-devices: trainer node count and TPU devices per trainer node.
   --rollout-num-devices / --engine-tp-size: total vLLM rollout TPU devices and tensor-parallel size per engine.
@@ -19,7 +19,7 @@ Examples:
   MILES_SCRIPT_EXTERNAL_RAY=1 python3 scripts/tpu/run_qwen3_0_6b_kuberay.py train \
     --compile-cache-dir /data/tmp/miles-cache
   MILES_SCRIPT_EXTERNAL_RAY=1 python3 scripts/tpu/run_qwen3_0_6b_kuberay.py train \
-    --num-trainer-devices 8 --rollout-num-devices 8 --engine-tp-size 4 \
+    --num-trainer-devices 8 --rollout-num-devices 8 --engine-tp-size 8 \
     --eval-data /data/datasets/gsm8k/test.parquet
 """
 
@@ -52,9 +52,9 @@ class ScriptArgs(U.ExecuteTrainConfig):
     compile_cache_dir: str = ""
     devices_per_node: int = 8  # v7x 2x2x1: 4 chips x 2 TensorCores
     actor_num_nodes: int = 1
-    num_trainer_devices: int = 4
-    rollout_num_devices: int = 4
-    engine_tp_size: int = 4
+    num_trainer_devices: int = 8
+    rollout_num_devices: int = 8
+    engine_tp_size: int = 8
     num_rollout: int = 3
     eval_data: str = ""
     eval_interval: int = 1

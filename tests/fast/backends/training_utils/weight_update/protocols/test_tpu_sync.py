@@ -171,16 +171,21 @@ class _RecordingEngine:
     def __init__(self, env: _FakeTpuSyncEnv, tp_size: int, events: list):
         self._env, self._tp_size, self._events = env, tp_size, events
 
-    async def init_tpu_sync_receiver(self, **kw) -> None:
-        self._events.append(("init", kw))
-        for r in range(self._tp_size):
-            self._env.controllers[-1].registered_units[_FakeRaidenId(kw["job_name"], str(r), "weights")] = {}
+    async def collective_rpc(self, method: str, *, args=None, kwargs=None, timeout=None) -> list:
+        del args, timeout
+        kw = dict(kwargs or {})
+        if method == "init_tpu_sync_on_worker":
+            self._events.append(("init", kw))
+            for r in range(self._tp_size):
+                self._env.controllers[-1].registered_units[_FakeRaidenId(kw["job_name"], str(r), "weights")] = {}
+        elif method == "install_tpu_sync_weights":
+            self._events.append(("install", {}))
+        else:
+            raise AssertionError(f"unexpected collective_rpc method: {method!r}")
+        return [{"ok": True}]
 
-    async def install_tpu_sync_weights(self) -> None:
-        self._events.append(("install", {}))
 
-
-def test_1d_whole_2d_fsdp_variable_metadata_and_contract(monkeypatch):
+def test_1d_whole_2d_fsdp_variable_metadata_and_buffer_ownership(monkeypatch):
     _FakeTpuSyncEnv().install(monkeypatch)
     assert isinstance(
         get_weight_transfer_protocol(Namespace(update_weight_transfer_mode="tpu-sync", colocate=False)),
@@ -192,16 +197,17 @@ def test_1d_whole_2d_fsdp_variable_metadata_and_contract(monkeypatch):
     assert tpu_sync._trainer_variable(1, "proj", torch.randn(4, 8, dtype=torch.float32), (4, 2)) == _FakeVarProto(
         "proj", [16, 8], [4, 1], [1, 0], 4, 1, ["fsdp", ""], [2]
     )
+
     base = torch.arange(32, dtype=torch.bfloat16).reshape(8, 4).clone()
-    for bad, blk in [
-        (torch.ones(4), (2, 0)),
-        (base[:3], None),
-        (base[:3].detach(), None),
-        (base.t(), None),
-        (base, (2, 0)),
-    ]:
-        with pytest.raises(AssertionError):
-            tpu_sync._check_bound_tensor("w", bad, blk, seen_ptrs=set(), expected_block=(4, 0))
+    seen: set[int] = set()
+    normalized = [
+        tpu_sync._own_contiguous_on_device(t, torch.device("cpu"), seen)
+        for t in (base[:3], base[:3].detach(), base.t(), base, base)
+    ]
+    assert len({t.data_ptr() for t in normalized}) == len(normalized)
+    for t in normalized:
+        assert t.is_contiguous() and t._base is None and t.storage_offset() == 0
+        assert t.untyped_storage().nbytes() == t.numel() * t.element_size()
 
 
 def test_rank0_transfer_lifecycle_dtypes_reuse_reconnect_and_updater(monkeypatch):

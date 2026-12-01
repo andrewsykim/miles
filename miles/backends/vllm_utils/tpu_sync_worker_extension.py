@@ -192,12 +192,6 @@ def _resolve_staging_dtype(name: str, weight_dtypes: Mapping[str, Any] | None) -
 class VllmTpuSyncWorkerExtension:
     """vLLM worker extension mixin receiving TP-sharded weights via tpu-sync."""
 
-    def start_weight_update(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def finish_weight_update(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
     def reset_encoder_cache(self) -> None:
         """Hook EngineCore calls during /pause cache clear; TPUWorker omits it."""
         reset = getattr(

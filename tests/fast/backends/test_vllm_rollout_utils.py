@@ -5,9 +5,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import multiprocessing
-import os
-import pickle
 import shlex
 import sys
 import types
@@ -28,13 +25,8 @@ from miles.backends.sglang_utils.sglang_api_client import (
     make_engine_api_client,
     probe_server_healthy,
 )
-from miles.backends.vllm_utils import launch_server, tpu_sync_worker_extension
-from miles.backends.vllm_utils.launch_server import (
-    PickleableProcessWrapper,
-    compute_vllm_launch_cmd,
-    install_subhost_process_patch,
-    patch_vllm_tpu_worker_env,
-)
+from miles.backends.vllm_utils import tpu_sync_worker_extension
+from miles.backends.vllm_utils.launch_server import compute_vllm_launch_cmd
 from miles.backends.vllm_utils.tpu_sync_worker_extension import (
     WEIGHT_FLIPPED_ATTR,
     VllmTpuSyncWorkerExtension,
@@ -45,6 +37,7 @@ from miles.backends.vllm_utils.vllm_api_client import VllmApiClient
 from miles.ray.rollout.inference_controller import _compute_server_cell_meta_from_info
 from miles.ray.rollout.server_cell import ServerCell, ServerCellMetadata
 from miles.ray.specs.inference import compute_inference_engine_env_vars
+from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 from miles.rollout.base_types import GenerateFnInput
 from miles.rollout.generate_hub import vllm_single_turn
 from miles.rollout.inference_rollout.compatibility import load_generate_function
@@ -56,7 +49,6 @@ from miles.utils.arguments import _VLLM_GENERATE_FUNCTION_PATH, miles_validate_a
 from miles.utils.chat_template_utils import deepseek, template
 from miles.utils.http_utils import GeneralHttpClientProvider
 from miles.utils.output_store import config as output_store_config
-from miles.utils.tpu_env import GKE_WEBHOOK_ENV_VARS, SUBHOST_LOCAL_RANK_OFFSET_ENV_VAR, SUBHOST_PORT_BASE_ENV_VAR
 from miles.utils.types import Sample
 from miles.utils.weight_version import assert_samples_weight_version_sane
 
@@ -180,10 +172,6 @@ async def test_api_client_factory_health_and_core_endpoints(monkeypatch: pytest.
         if p == "/reset_prefix_cache":
             flush_calls += 1
             return httpx.Response(200, json={"success": False}) if flush_calls == 1 else httpx.Response(200, text="OK")
-        if p == "/start_weight_update":
-            return httpx.Response(404)
-        if p == "/finish_weight_update":
-            return httpx.Response(501)
         if p == "/update_weight_version":
             return httpx.Response(200, json={"success": True, "new_version": json.loads(req.content)["new_version"]})
         if p == "/weight_info":
@@ -213,14 +201,19 @@ async def test_api_client_factory_health_and_core_endpoints(monkeypatch: pytest.
     await client.flush_cache()
     await client.abort_all_requests()
     assert flush_calls == 2
-    assert (await client.begin_weight_update())["success"] and (await client.end_weight_update())["success"]
+    assert (await client.begin_weight_update()) == {"success": True}
+    assert (await client.end_weight_update()) == {"success": True}
     assert (await client.update_weight_version("7"))["new_version"] == "7" and await client.get_weight_version() == "7"
-    assert (
-        await client.init_tpu_sync_receiver(
-            controller_address="10.0.0.1:5000", job_name="s0", weight_shapes={"a": [4]}, weight_dtypes={"a": "float32"}
-        )
-    )["success"]
-    assert (await client.install_tpu_sync_weights())["success"]
+    assert await client.collective_rpc(
+        "init_tpu_sync_on_worker",
+        kwargs={
+            "controller_address": "10.0.0.1:5000",
+            "job_name": "s0",
+            "weight_shapes": {"a": [4]},
+            "weight_dtypes": {"a": "float32"},
+        },
+    ) == [{"ok": True}]
+    assert await client.collective_rpc("install_tpu_sync_weights") == [{"ok": True}]
     rpc_body = json.loads([r for r in reqs if r.url.path == "/collective_rpc"][0].content)
     assert rpc_body["method"] == "init_tpu_sync_on_worker" and rpc_body["kwargs"]["weight_dtypes"] == {"a": "float32"}
 
@@ -491,63 +484,22 @@ def test_worker_extension_init_install_cleanup_and_reset_encoder_cache(monkeypat
     assert called == [True]
 
 
-def _dummy_target(x: int) -> int:
-    return x + 1
-
-
-def test_launch_server_subhost_patch_wrapper_and_cmd(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[int, int, int, int]] = []
-    fake_worker = types.ModuleType("vllm_torchtpu.worker.tpu_worker")
-    fake_worker._configure_tpu_process_env = lambda r, lr, ws, lws: calls.append((r, lr, ws, lws))
-    for k, m in [
-        ("vllm_torchtpu", types.ModuleType("vllm_torchtpu")),
-        ("vllm_torchtpu.worker", types.ModuleType("vllm_torchtpu.worker")),
-        ("vllm_torchtpu.worker.tpu_worker", fake_worker),
-    ]:
-        monkeypatch.setitem(sys.modules, k, m)
-    for key in GKE_WEBHOOK_ENV_VARS:
-        monkeypatch.setenv(key, "pod")
-    monkeypatch.setenv(SUBHOST_LOCAL_RANK_OFFSET_ENV_VAR, "2")
-    monkeypatch.setenv(SUBHOST_PORT_BASE_ENV_VAR, "21040")
-    monkeypatch.setattr(launch_server.os, "makedirs", lambda *_a, **_kw: None)
-
-    assert patch_vllm_tpu_worker_env() is True and patch_vllm_tpu_worker_env() is True
-    devs, ports = [], []
-    for rank, passed_lr in ((0, 0), (1, 1), (2, 2), (3, 5)):
-        fake_worker._configure_tpu_process_env(rank, passed_lr, 4, 8)
-        devs.append(os.environ["TPU_VISIBLE_DEVICES"])
-        ports.append((os.environ["MEGASCALE_PORT"], os.environ["MEGASCALE_DEBUG_PORT"]))
-    assert devs == ["2", "3", "4", "5"] and ports == [
-        ("21040", "21041"),
-        ("21042", "21043"),
-        ("21044", "21045"),
-        ("21046", "21047"),
-    ]
-    assert "MEGASCALE_NUM_SLICES" not in os.environ and os.environ["TPU_LOG_DIR"] == "/tmp/tpu_logs/rank_5"
-
-    restored = pickle.loads(pickle.dumps(PickleableProcessWrapper(_dummy_target)))
-    monkeypatch.setattr(launch_server, "install_subhost_process_patch", lambda: None)
-    monkeypatch.setattr(launch_server, "patch_vllm_tpu_worker_env", lambda: True)
-    assert restored(41) == 42
-    monkeypatch.setattr(multiprocessing.process.BaseProcess, "__init__", multiprocessing.process.BaseProcess.__init__)
-    monkeypatch.setattr(launch_server, "_orig_base_process_init", None)
-    install_subhost_process_patch()
-    assert isinstance(multiprocessing.Process(target=_dummy_target, args=(1,))._target, PickleableProcessWrapper)
-
+def test_compute_vllm_launch_cmd() -> None:
     cmd = shlex.split(
         compute_vllm_launch_cmd(
             Namespace(vllm_gpu_memory_utilization=0.8, vllm_max_model_len=2048, vllm_max_num_seqs=32),
             interpreter_prefix=["python3"],
             model_path="/m",
-            tp_size=4,
+            tp_size=8,
             host="[::1]",
             port=8123,
             random_seed=7,
         )
     )
-    assert cmd[:4] == ["python3", "-m", "miles.backends.vllm_utils.launch_server", "/m"]
+    assert cmd[:5] == ["python3", "-m", "vllm.entrypoints.cli.main", "serve", "/m"]
     assert (
         cmd[cmd.index("--host") + 1] == "::1"
+        and cmd[cmd.index("--tensor-parallel-size") + 1] == "8"
         and cmd[cmd.index("--logprobs-mode") + 1] == "processed_logprobs"
         and "--enable-scale-out" in cmd
     )
@@ -577,7 +529,7 @@ def test_sglang_constants_and_fallback_server_args(monkeypatch: pytest.MonkeyPat
     ) == {"enable": False}
 
 
-async def test_server_cell_and_inference_spec_vllm_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_server_cell_and_inference_spec_vllm_wiring() -> None:
     info = SimpleNamespace(
         cell_id="inference-engine-0-0-0",
         worker_names=["inference-engine-0-0-0-0"],
@@ -585,7 +537,7 @@ async def test_server_cell_and_inference_spec_vllm_wiring(monkeypatch: pytest.Mo
         meta={
             "model_id": "default",
             "worker_type": "regular",
-            "num_gpus_per_engine": 4,
+            "num_gpus_per_engine": 8,
             "gpu_offset": 0,
             "sglang_api_key": "k-norm",
             "sglang_admin_api_key": "k-admin",
@@ -612,16 +564,10 @@ async def test_server_cell_and_inference_spec_vllm_wiring(monkeypatch: pytest.Mo
     finally:
         await cell.dispose()
 
-    monkeypatch.setattr(
-        platforms.current_platform,
-        "noset_visible_devices_env_vars",
-        {"RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS": "1"},
-        raising=False,
-    )
     envs = compute_inference_engine_env_vars(
-        Namespace(rollout_engine="vllm"), tp_size=4, pp_size=1, health_check_timeout_seconds=20
+        Namespace(rollout_engine="vllm"), tp_size=8, pp_size=1, health_check_timeout_seconds=20
     )
-    assert envs == {"RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS": "1", "VLLM_SERVER_DEV_MODE": "1"}
+    assert envs == {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {"VLLM_SERVER_DEV_MODE": "1"}
 
 
 def test_vllm_rollout_cli_args_and_transfer_mode_validation(monkeypatch: pytest.MonkeyPatch) -> None:

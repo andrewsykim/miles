@@ -423,44 +423,6 @@ class _BaseActorManager(Generic[SpecT]):
     def _compute_remote_options(self) -> dict:
         return {}
 
-    def _platform_worker_env(self, scheduling) -> dict[str, str]:
-        platform = platforms.current_platform
-        if not platform.separate_role_placement_groups or scheduling.pg_name is None:
-            return {}
-        gpus_per_cell = scheduling.gpus_per_cell()
-        if gpus_per_cell <= 0:
-            return {}
-        pg = self.manager.pgs[scheduling.pg_name]
-        slot_start = scheduling.pg_slot_offset + self.parent.cell_index * gpus_per_cell
-        node_ips = list(pg.pg_reordered_node_ips[slot_start : slot_start + gpus_per_cell])
-        devices_per_node = pg.devices_per_node
-        offset = (
-            pg.pg_reordered_gpu_ids[slot_start]
-            if 0 < gpus_per_cell < devices_per_node and slot_start < len(pg.pg_reordered_gpu_ids)
-            else 0
-        )
-        if isinstance(self.spec, BaseCommandSpec):
-            return platform.rollout_worker_env_vars(
-                bundle_node_ips=node_ips,
-                tp_size=gpus_per_cell,
-                devices_per_node=devices_per_node or scheduling.num_gpus_per_node,
-                subhost_offset=offset,
-            )
-        world_size, rank = scheduling.num_workers_per_cell, self.worker_in_cell_index
-        if len(node_ips) == world_size and 0 <= rank < world_size:
-            local_rank, local_world_size = node_ips[:rank].count(node_ips[rank]), node_ips.count(node_ips[rank])
-        else:
-            local_world_size = max(1, min(world_size, devices_per_node or world_size))
-            local_rank = rank % local_world_size
-        return platform.worker_distributed_env_vars(
-            bundle_node_ips=node_ips,
-            local_rank=local_rank,
-            world_size=world_size,
-            local_world_size=local_world_size,
-            devices_per_node=devices_per_node,
-            subhost_offset=offset,
-        )
-
     def _create_actor(self, actor_class: type, **ctor_kwargs) -> ray.actor.ActorHandle:
         scheduling = self.spec.scheduling(self.manager.scaling)
         scheduling_strategy = None
@@ -474,11 +436,7 @@ class _BaseActorManager(Generic[SpecT]):
 
         remote_options = self._compute_remote_options()
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
-        env_vars = {
-            **self.manager.worker_env,
-            **self._platform_worker_env(scheduling),
-            **self.spec.env_var(self.launch_context),
-        }
+        env_vars = {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}
         if (accelerator := os.environ.get("MILES_ACCELERATOR")) is not None:
             env_vars = {"MILES_ACCELERATOR": accelerator, **env_vars}
 

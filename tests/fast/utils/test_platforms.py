@@ -1,5 +1,4 @@
 import importlib.util
-import os
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -9,8 +8,6 @@ import torch
 
 from miles import platforms
 from miles.ray import train_actor
-from miles.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
-from miles.utils import tpu_env
 
 
 def _load_tpu_platform(monkeypatch: pytest.MonkeyPatch):
@@ -60,18 +57,11 @@ def test_cuda_platform_defaults_and_upstream_capabilities():
         cuda.true_on_policy_fp32_logprobs,
     ) == (True, False, True, True, True, True, False)
     assert cuda.weight_transfer_modes is None
-    assert cuda.noset_visible_devices_env_vars == {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST}
     assert cuda.ray_actor_accelerator_options(0.4, claim_whole_device=True) == {"num_gpus": 0.4}
-    assert cuda.create_placement_group_bundles(
-        role="shared", num_devices=2, devices_per_node=8, allocated_slices={}, ray_nodes=[]
-    ) == ([{"GPU": 1, "CPU": 1}, {"GPU": 1, "CPU": 1}], "PACK")
-    assert (
-        cuda.worker_distributed_env_vars(
-            bundle_node_ips=["10.0.0.1"], local_rank=0, world_size=1, local_world_size=1, devices_per_node=8
-        )
-        == {}
+    assert cuda.create_placement_group_bundles(role="shared", num_devices=2, allocated_slices={}, ray_nodes=[]) == (
+        [{"GPU": 1, "CPU": 1}, {"GPU": 1, "CPU": 1}],
+        "PACK",
     )
-    assert cuda.rollout_worker_env_vars(bundle_node_ips=["10.0.0.1"], tp_size=1, devices_per_node=8) == {}
 
 
 def test_tpu_platform_capabilities_device_and_ray_options(monkeypatch):
@@ -89,7 +79,6 @@ def test_tpu_platform_capabilities_device_and_ray_options(monkeypatch):
         tpu.true_on_policy_fp32_logprobs,
     ) == ("tpu", "TPU", "sdpa", False, False, False, True, False, True)
     assert tpu.weight_transfer_modes == frozenset({"ici", "tpu-sync"})
-    assert tpu.noset_visible_devices_env_vars == {"RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS": "1"}
 
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     assert tpu.current_device() == torch.device("cpu")
@@ -121,112 +110,3 @@ def test_tpu_platform_capabilities_device_and_ray_options(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="Ray assigned this worker no TPU"):
         train_actor.get_local_gpu_id()
-
-
-def test_tpu_worker_and_rollout_env_vars(monkeypatch):
-    tpu = _load_tpu_platform(monkeypatch)
-    monkeypatch.delenv("MILES_TPU_SHARED_SLICE", raising=False)
-    monkeypatch.delenv("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", raising=False)
-
-    full_train = tpu.worker_distributed_env_vars(
-        bundle_node_ips=["10.4.17.6"] * 8, local_rank=3, world_size=8, local_world_size=8, devices_per_node=8
-    )
-    assert (
-        full_train["LOCAL_RANK"],
-        full_train["LOCAL_WORLD_SIZE"],
-        full_train["TPU_WORKER_HOSTNAMES"],
-        full_train["TORCH_TPU_TOPOLOGY"],
-        full_train["TORCHINDUCTOR_FX_GRAPH_CACHE"],
-    ) == ("3", "8", "10.4.17.6", "2,2,1,2", "0")
-    assert full_train["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(f"10.4.17.6:{8471 + r}" for r in range(8))
-    assert tpu_env.POP_WEBHOOK_ENV_VAR not in full_train
-    assert "ALLOW_MULTIPLE_LIBTPU_LOAD" not in full_train
-
-    full_rollout = tpu.rollout_worker_env_vars(
-        bundle_node_ips=["10.4.17.7"] * 8, tp_size=8, devices_per_node=8, subhost_offset=0
-    )
-    assert (full_rollout["TPU_MULTIHOST_BACKEND"], full_rollout["TORCH_TPU_TOPOLOGY"]) == ("mp", "2,2,1,2")
-    assert full_rollout["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(f"10.4.17.7:{8471 + r}" for r in range(8))
-    assert tpu_env.POP_WEBHOOK_ENV_VAR not in full_rollout
-
-    multihost_train = tpu.worker_distributed_env_vars(
-        bundle_node_ips=["10.4.17.5"] * 8 + ["10.4.17.6"] * 8,
-        local_rank=1,
-        world_size=16,
-        local_world_size=8,
-        devices_per_node=8,
-    )
-    assert multihost_train["TORCH_TPU_TOPOLOGY"] == "2,2,2,2"
-    assert multihost_train["TPU_WORKER_HOSTNAMES"] == "10.4.17.5,10.4.17.6"
-    assert len(multihost_train["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")) == 16
-
-    sub_train = tpu.worker_distributed_env_vars(
-        bundle_node_ips=["10.4.17.6"] * 4,
-        local_rank=2,
-        world_size=4,
-        local_world_size=4,
-        devices_per_node=8,
-        subhost_offset=0,
-    )
-    assert sub_train["TORCH_TPU_TOPOLOGY"] == "1,2,1,2"
-    assert sub_train["ALLOW_MULTIPLE_LIBTPU_LOAD"] == "1"
-    assert (
-        sub_train[tpu_env.SLOT_DEVICE_ENV_VAR],
-        sub_train["MEGASCALE_COORDINATOR_ADDRESS"],
-        sub_train["MEGASCALE_PORT"],
-        sub_train["MEGASCALE_DEBUG_PORT"],
-    ) == ("2", "127.0.0.1:21000", "21004", "21005")
-    assert sub_train[tpu_env.POP_WEBHOOK_ENV_VAR] == "1"
-
-    sub_rollout = tpu.rollout_worker_env_vars(
-        bundle_node_ips=["10.4.17.6"] * 4, tp_size=4, devices_per_node=8, subhost_offset=4
-    )
-    assert sub_rollout[tpu_env.SUBHOST_LOCAL_RANK_OFFSET_ENV_VAR] == "4"
-    assert sub_rollout[tpu_env.SUBHOST_PORT_BASE_ENV_VAR] == "21080"
-    assert sub_rollout["VLLM_CACHE_ROOT"] == "/tmp/vllm_cache_tp4_off4"
-    assert sub_rollout[tpu_env.POP_WEBHOOK_ENV_VAR] == "1"
-    assert "TPU_LOCAL_RANK_OFFSET" not in sub_rollout
-
-    monkeypatch.setenv("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT", "/data/cache")
-    cached = tpu.rollout_worker_env_vars(
-        bundle_node_ips=["10.4.17.6"] * 4, tp_size=4, devices_per_node=8, subhost_offset=4
-    )
-    assert cached["VLLM_CACHE_ROOT"] == "/data/cache/rollout_tp4_off4/vllm_cache"
-    assert cached["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] == "/data/cache/rollout_tp4_off4/tpu_tier3"
-
-    with pytest.raises(ValueError, match="no TPU v7x topology for 3 cores"):
-        tpu.worker_distributed_env_vars(
-            bundle_node_ips=["10.4.17.6"] * 3, local_rank=0, world_size=3, local_world_size=3, devices_per_node=8
-        )
-
-    monkeypatch.setenv("MILES_TPU_SHARED_SLICE", "0,8,localhost:30108")
-    assert (
-        tpu.worker_distributed_env_vars(
-            bundle_node_ips=["10.4.17.6"] * 4, local_rank=0, world_size=4, local_world_size=4, devices_per_node=8
-        )
-        == {}
-    )
-
-
-def test_tpu_env_prepare_subhost_process_env(monkeypatch, tmp_path):
-    custom_env = {"TPU_WORKER_ID": "0", "TPU_HOST_BOUNDS": "1,1,1", "KEEP_ME": "yes"}
-    tpu_env.pop_gke_webhook_env_vars(custom_env)
-    assert custom_env == {"KEEP_ME": "yes"}
-
-    monkeypatch.delenv(tpu_env.POP_WEBHOOK_ENV_VAR, raising=False)
-    monkeypatch.setenv("TPU_WORKER_ID", "7")
-    tpu_env.prepare_subhost_process_env()
-    assert os.environ["TPU_WORKER_ID"] == "7"
-
-    log_dir = tmp_path / "rank_5"
-    monkeypatch.setenv(tpu_env.POP_WEBHOOK_ENV_VAR, "1")
-    monkeypatch.setenv(tpu_env.SLOT_DEVICE_ENV_VAR, "5")
-    monkeypatch.setenv("TPU_LOG_DIR", str(log_dir))
-    monkeypatch.setenv("TPU_VISIBLE_CHIPS", "0,1,2,3,4,5,6,7")
-    monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
-
-    tpu_env.prepare_subhost_process_env()
-
-    assert "TPU_WORKER_ID" not in os.environ
-    assert (os.environ["TPU_VISIBLE_CHIPS"], os.environ["TPU_VISIBLE_DEVICES"]) == ("5", "5")
-    assert log_dir.is_dir()

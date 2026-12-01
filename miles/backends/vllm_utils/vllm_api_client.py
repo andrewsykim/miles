@@ -65,15 +65,6 @@ class VllmApiClient:
         response.raise_for_status()
         return response.json() if (parse_json and response.content) else None
 
-    async def _post_optional(self, endpoint: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        try:
-            res = await self._request("POST", endpoint, payload=payload)
-            return res if isinstance(res, dict) else {"success": True}
-        except httpx.HTTPStatusError as err:
-            if err.response.status_code in (404, 405, 501):
-                return {"success": True}
-            raise
-
     async def health_generate(self, timeout: float | httpx.Timeout = 5.0) -> bool:
         await self._request("GET", "health", timeout=timeout, parse_json=False, headers=self._normal_headers)
         return True
@@ -133,11 +124,11 @@ class VllmApiClient:
 
     async def begin_weight_update(self, selector: str = "all", sync_base: bool = True) -> dict[str, Any]:
         del selector, sync_base
-        return await self._post_optional("start_weight_update")
+        return {"success": True}
 
     async def end_weight_update(self, expected_lora_checksums: Any = None) -> dict[str, Any]:
         del expected_lora_checksums
-        return await self._post_optional("finish_weight_update", payload={})
+        return {"success": True}
 
     async def update_weight_version(self, weight_version: str, abort_all_requests: bool = False) -> dict[str, Any]:
         if abort_all_requests:
@@ -166,25 +157,3 @@ class VllmApiClient:
         if isinstance(res, dict) and "results" in res:
             return list(res["results"])
         raise RuntimeError(f"Unexpected /collective_rpc response from {self.server_url}: {res!r}")
-
-    async def init_tpu_sync_receiver(
-        self,
-        *,
-        controller_address: str,
-        job_name: str,
-        weight_shapes: dict[str, list[int]],
-        weight_dtypes: dict[str, str] | None = None,
-        parallelism: int = 8,
-    ) -> dict[str, Any]:
-        kw: dict[str, Any] = {
-            "controller_address": controller_address,
-            "job_name": job_name,
-            "weight_shapes": weight_shapes,
-            "parallelism": parallelism,
-        }
-        if weight_dtypes is not None:
-            kw["weight_dtypes"] = weight_dtypes
-        return {"success": True, "results": await self.collective_rpc("init_tpu_sync_on_worker", kwargs=kw)}
-
-    async def install_tpu_sync_weights(self) -> dict[str, Any]:
-        return {"success": True, "results": await self.collective_rpc("install_tpu_sync_weights")}
