@@ -68,10 +68,11 @@ def create_fsdp_parallel_state(args: Namespace) -> ParallelState:
 
     # The FSDP backend is pure data parallel: every parallelism axis other than dp is
     # a single-rank group, so collectives issued on them are no-ops.
-    # Every rank creates all world_size singleton groups in the same order. tpu_dist enforces this, and the
-    # per-rank new_group([rank]) it replaces broke new_group's every-rank contract. The cost is world_size
-    # group creations at startup on every platform.
-    self_group, _ = dist.new_subgroups_by_enumeration([[r] for r in range(world_size)])
+    if platforms.current_platform.spmd_subgroup_creation:
+        # Every rank creates all world_size singleton groups in the same order (required by tpu_dist).
+        self_group, _ = dist.new_subgroups_by_enumeration([[r] for r in range(world_size)])
+    else:
+        self_group = dist.new_group([rank])
     gloo_group = get_gloo_group()
 
     parallel_state = ParallelState(
@@ -79,7 +80,7 @@ def create_fsdp_parallel_state(args: Namespace) -> ParallelState:
             rank=rank,
             size=world_size,
             group=dp_mesh.get_group(),
-            gloo_group=gloo_group,
+            gloo_group=None if platforms.current_platform.dynamic_shapes else gloo_group,
         ),
         intra_dp_cp=GroupInfo(
             rank=rank,

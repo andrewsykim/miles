@@ -6,7 +6,9 @@ import shlex
 
 try:
     from sglang.srt.server_args import ServerArgs
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name is None or exc.name.split(".", 1)[0] != "sglang":
+        raise
     ServerArgs = None  # type: ignore[assignment,misc]
 
 from miles.backends.sglang_utils.arguments import sglang_attention_dp_enabled

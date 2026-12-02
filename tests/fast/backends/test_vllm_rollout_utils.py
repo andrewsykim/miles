@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import importlib.util
 import json
 import shlex
 import sys
 import types
 from argparse import Namespace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -185,6 +187,11 @@ async def test_api_client_factory_health_and_core_endpoints(monkeypatch: pytest.
     assert await probe_server_healthy(SERVER_URL, api_key="sec", engine_type="sglang") is True
     assert await probe_server_healthy(SERVER_URL, api_key=None, engine_type="vllm") is True
     assert reqs[0].headers["Authorization"] == "Bearer sec" and "Authorization" not in reqs[1].headers
+
+    # SGLang probe preserves exact status_code == 200 semantics (204 is False, not 2xx raise_for_status).
+    _patch_http(monkeypatch, lambda _r: httpx.Response(204))
+    assert await probe_server_healthy(SERVER_URL, api_key="sec", engine_type="sglang") is False
+    reqs = _patch_http(monkeypatch, _handler)
 
     # Normal routes use api_key; admin/dev routes prefer admin_api_key.
     await vllm_client.get_server_info()
@@ -527,6 +534,47 @@ def test_sglang_constants_and_fallback_server_args(monkeypatch: pytest.MonkeyPat
     assert dumper_utils._get_phase_override_configs(
         Namespace(dumper_enable=False, dumper_inference=None), dumper_utils.DumperPhase.INFERENCE
     ) == {"enable": False}
+
+
+def test_optional_sglang_import_guard_reraises_transitive_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    constants_path = Path(sglang_constants.__file__)
+
+    def _exec_constants_with_finder(finder) -> types.ModuleType:
+        saved = {k: v for k, v in sys.modules.items() if k == "sglang" or k.startswith("sglang.")}
+        for k in saved:
+            monkeypatch.delitem(sys.modules, k, raising=False)
+        monkeypatch.setattr(sys, "meta_path", [finder, *sys.meta_path])
+        spec = importlib.util.spec_from_file_location("_test_sglang_constants_guard", constants_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    class _RaiseOnSglang:
+        def __init__(self, exc: BaseException):
+            self._exc = exc
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "sglang" or fullname.startswith("sglang."):
+                raise self._exc
+            return None
+
+    with monkeypatch.context() as mp:
+        mod = _exec_constants_with_finder(
+            _RaiseOnSglang(ModuleNotFoundError("No module named 'sglang'", name="sglang"))
+        )
+        assert mod.GPU_MEMORY_TYPE_WEIGHTS == "weights"
+        mp.undo()
+
+    with monkeypatch.context():
+        with pytest.raises(ModuleNotFoundError, match="sgl_kernel"):
+            _exec_constants_with_finder(
+                _RaiseOnSglang(ModuleNotFoundError("No module named 'sgl_kernel'", name="sgl_kernel"))
+            )
+
+    with monkeypatch.context():
+        with pytest.raises(ImportError, match="libcudart.so"):
+            _exec_constants_with_finder(_RaiseOnSglang(ImportError("libcudart.so: cannot open shared object file")))
 
 
 async def test_server_cell_and_inference_spec_vllm_wiring() -> None:

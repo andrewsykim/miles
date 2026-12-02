@@ -3,7 +3,9 @@ from typing import Any, ClassVar
 
 try:
     from sglang_router.launch_router import RouterArgs
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name is None or exc.name.split(".", 1)[0] != "sglang_router":
+        raise
     RouterArgs = None  # type: ignore[assignment,misc]
 
 from miles.router.backend import RouterKind

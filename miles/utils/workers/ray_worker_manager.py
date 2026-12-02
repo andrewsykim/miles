@@ -60,6 +60,11 @@ _ACTOR_NAME = "ray_worker_manager"
 _LIVENESS_SCAN_INTERVAL_SECONDS = 10.0
 
 
+def _non_default_accelerator() -> str | None:
+    accelerator = os.environ.get("MILES_ACCELERATOR")
+    return accelerator if accelerator and accelerator != platforms.Platform.device_type else None
+
+
 class RayWorkerManager:
     def __init__(self):
         self.port_allocator = PortAllocator()
@@ -75,7 +80,7 @@ class RayWorkerManager:
         report_process_ends: bool = False,
     ):
         options: dict[str, Any] = {"name": _ACTOR_NAME}
-        if (accelerator := os.environ.get("MILES_ACCELERATOR")) is not None:
+        if (accelerator := _non_default_accelerator()) is not None:
             options["runtime_env"] = {"env_vars": {"MILES_ACCELERATOR": accelerator}}
         obj = ray.remote(RayWorkerManager).options(**options).remote()
         ray.get(
@@ -437,7 +442,7 @@ class _BaseActorManager(Generic[SpecT]):
         remote_options = self._compute_remote_options()
         remote_class = ray.remote(**remote_options)(actor_class) if remote_options else ray.remote(actor_class)
         env_vars = {**self.manager.worker_env, **self.spec.env_var(self.launch_context)}
-        if (accelerator := os.environ.get("MILES_ACCELERATOR")) is not None:
+        if (accelerator := _non_default_accelerator()) is not None:
             env_vars = {"MILES_ACCELERATOR": accelerator, **env_vars}
 
         return remote_class.options(

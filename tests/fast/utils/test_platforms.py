@@ -51,11 +51,14 @@ def test_cuda_platform_defaults_and_upstream_capabilities():
         cuda.supports_pin_memory,
         cuda.separate_role_placement_groups,
         cuda.ray_assigns_device_ids,
+        cuda.gradient_checkpointing_use_reentrant,
+        cuda.supports_cross_device_data_swap,
+        cuda.spmd_subgroup_creation,
         cuda.gather_backward,
         cuda.grouped_mm,
         cuda.tensor_parallel,
         cuda.true_on_policy_fp32_logprobs,
-    ) == (True, False, True, True, True, True, False)
+    ) == (True, False, True, None, True, False, True, True, True, False)
     assert cuda.weight_transfer_modes is None
     assert cuda.ray_actor_accelerator_options(0.4, claim_whole_device=True) == {"num_gpus": 0.4}
     assert cuda.create_placement_group_bundles(role="shared", num_devices=2, allocated_slices={}, ray_nodes=[]) == (
@@ -76,8 +79,11 @@ def test_tpu_platform_capabilities_device_and_ray_options(monkeypatch):
         tpu.dynamic_shapes,
         tpu.separate_role_placement_groups,
         tpu.ray_assigns_device_ids,
+        tpu.gradient_checkpointing_use_reentrant,
+        tpu.supports_cross_device_data_swap,
+        tpu.spmd_subgroup_creation,
         tpu.true_on_policy_fp32_logprobs,
-    ) == ("tpu", "TPU", "sdpa", False, False, False, True, False, True)
+    ) == ("tpu", "TPU", "sdpa", False, False, False, True, False, False, False, True, True)
     assert tpu.weight_transfer_modes == frozenset({"ici", "tpu-sync"})
 
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
@@ -98,6 +104,10 @@ def test_tpu_platform_capabilities_device_and_ray_options(monkeypatch):
     assert tpu.local_device_id(worker_in_pod_index=None, ray_device_ids=lambda: []) == 6
     monkeypatch.delenv("LOCAL_RANK", raising=False)
     assert tpu.local_device_id(worker_in_pod_index=None, ray_device_ids=lambda: ["5"]) == 5
+
+    monkeypatch.setattr(train_actor, "current_platform", platforms.Platform())
+    monkeypatch.setattr(train_actor.ray, "get_gpu_ids", lambda: ["GPU-uuid-0"])
+    assert train_actor._held_gpu_ids() == ["GPU-uuid-0"]
 
     monkeypatch.setattr(train_actor, "current_platform", tpu)
     monkeypatch.setattr(

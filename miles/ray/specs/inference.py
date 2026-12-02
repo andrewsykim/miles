@@ -461,7 +461,7 @@ def _compute_spec_inference_engine(
                 needs_offload=server_group_config.needs_offload,
                 update_weights=model_cfg.update_weights,
                 health_check_timeout_seconds=compute_health_check_timeout_seconds(pp_size=server_group_config.pp_size),
-                engine_type=args.rollout_engine,
+                **({"engine_type": args.rollout_engine} if args.rollout_engine != "sglang" else {}),
             ),
         ),
     )

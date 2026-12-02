@@ -36,6 +36,9 @@ def _fake_platform(device_type: str, *, device: torch.device = _CPU) -> platform
         device_type = target_device_type
         default_attn_implementation = "flash_attention_2" if is_cuda else "sdpa"
         supports_pin_memory = is_cuda
+        gradient_checkpointing_use_reentrant = None if is_cuda else False
+        supports_cross_device_data_swap = is_cuda
+        spmd_subgroup_creation = not is_cuda
         premul_sum_reduce = is_cuda
         dynamic_shapes = is_cuda
 
@@ -214,6 +217,40 @@ def test_apply_fsdp2_tpu_knobs_and_incremental_premove_gc(monkeypatch: pytest.Mo
     assert model.force_sum == [True] and model.b0.force_sum == [True]
     assert model.head.weight is model.emb.weight and model.emb.weight.device.type == "meta"
     assert model.buf_a is model.buf_b and model.buf_a.device.type == "meta"
+
+    # On CUDA (supports_cross_device_data_swap=True), apply_fsdp2 skips premove and never touches current_device().
+    cuda_model = _Model()
+    cuda_sharded: list[torch.nn.Module] = []
+
+    class _CudaNoDeviceProbe(platforms.Platform):
+        def current_device(self) -> torch.device:
+            raise AssertionError("CUDA apply_fsdp2 must not probe current_device()")
+
+    monkeypatch.setattr(platforms, "current_platform", _CudaNoDeviceProbe())
+    monkeypatch.setattr("torch.distributed.fsdp.fully_shard", lambda mod, **kw: cuda_sharded.append(mod))
+    actor_module.apply_fsdp2(cuda_model, cpu_offload=True, args=SimpleNamespace(backend=SimpleNamespace(fp16=False)))
+    assert cuda_sharded == [cuda_model.b0, cuda_model.b1, cuda_model]
+    assert cuda_model.b0.linear.weight.device.type == "cpu"
+    assert cuda_model.force_sum == [] and cuda_model.b0.force_sum == []
+
+    # _rebind_buffers_to_device runs under no_grad and copies shared buffers only once.
+    buf_model = torch.nn.Module()
+    shared = torch.ones(2, requires_grad=True)
+    buf_model.register_buffer("a", shared)
+    buf_model.register_buffer("b", shared)
+    to_calls = 0
+    orig_to = torch.Tensor.to
+
+    def _counting_to(self, *args, **kwargs):
+        nonlocal to_calls
+        if self is shared:
+            to_calls += 1
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", _counting_to)
+    actor_module._rebind_buffers_to_device(buf_model, torch.device("meta"))
+    assert to_calls == 1
+    assert buf_model.a is buf_model.b and buf_model.a.device.type == "meta" and buf_model.a.grad_fn is None
 
 
 def test_fsdp_4d_mask_forward_matches_packed_slices_with_padded_rows(

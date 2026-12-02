@@ -21,7 +21,9 @@ from tokenizers import Tokenizer
 
 try:
     from sglang.srt.entrypoints.openai.protocol import Tool
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name is None or exc.name.split(".", 1)[0] != "sglang":
+        raise
     from pydantic import BaseModel, Field
 
     class _ToolFunction(BaseModel):

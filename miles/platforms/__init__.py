@@ -21,6 +21,12 @@ class Platform:
     supports_pin_memory: bool = True
     separate_role_placement_groups: bool = False
     ray_assigns_device_ids: bool = True
+    # HF gradient_checkpointing_enable use_reentrant override; None keeps HF's default (no kwargs)
+    gradient_checkpointing_use_reentrant: bool | None = None
+    # tensor.data = tensor.to(device) works across CPU and this accelerator (FSDP2 init and CPU offload)
+    supports_cross_device_data_swap: bool = True
+    # dist.new_group requires every rank to enumerate all subgroups in lockstep (SPMD)
+    spmd_subgroup_creation: bool = False
     # the torch.compile backend for model code
     compile_backend = "inductor"
     # Triton kernels (e.g. --log-probs-backend fused) run here

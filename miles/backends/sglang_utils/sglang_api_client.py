@@ -52,9 +52,16 @@ async def probe_server_healthy(
     engine_type: str = "sglang",
 ) -> bool:
     try:
-        return await make_engine_api_client(engine_type, server_url=server_url, api_key=api_key).health_generate(
-            timeout=timeout
+        if engine_type != "sglang":
+            return await make_engine_api_client(engine_type, server_url=server_url, api_key=api_key).health_generate(
+                timeout=timeout
+            )
+        response = await GeneralHttpClientProvider.client().get(
+            f"{server_url}/health_generate",
+            headers=_compute_headers(api_key),
+            timeout=timeout,
         )
+        return response.status_code == 200
     except (httpx.HTTPError, OSError):
         return False
 

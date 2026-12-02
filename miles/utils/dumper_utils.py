@@ -15,7 +15,9 @@ import torch.distributed as dist
 
 try:
     from sglang.srt.debug_utils.dumper import DumperConfig, _get_rank, dumper
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name is None or exc.name.split(".", 1)[0] != "sglang":
+        raise
     DumperConfig = _get_rank = dumper = None  # type: ignore[assignment,misc]
 
 from miles.backends.training_utils.model_companion import ModelCompanionInstallationUtils

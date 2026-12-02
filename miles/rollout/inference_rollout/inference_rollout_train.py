@@ -26,7 +26,12 @@ logger = logging.getLogger(__name__)
 
 
 def _abort_worker(args: Namespace, url: str):
-    if args.rollout_engine == "vllm":
+    if (
+        getattr(
+            args, "rollout_engine", "sglang"
+        )  # config-access-exempt: abort() accepts synthetic Namespaces lacking rollout_engine
+        == "vllm"
+    ):
         return make_engine_api_client(
             "vllm",
             server_url=url,

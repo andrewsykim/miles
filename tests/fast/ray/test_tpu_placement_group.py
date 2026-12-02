@@ -231,3 +231,7 @@ async def test_ray_worker_manager_launch_forwards_miles_accelerator(monkeypatch)
     handle = RayWorkerManager.launch(worker_manager_args(), [], {}, comm_backend=WorkerCommBackend.RAY)
 
     assert handle.options["runtime_env"] == {"env_vars": {"MILES_ACCELERATOR": "tpu"}}
+
+    monkeypatch.setenv("MILES_ACCELERATOR", "cuda")
+    cuda_handle = RayWorkerManager.launch(worker_manager_args(), [], {}, comm_backend=WorkerCommBackend.RAY)
+    assert "runtime_env" not in cuda_handle.options

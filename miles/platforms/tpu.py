@@ -47,6 +47,12 @@ class TpuPlatform(Platform):
     supports_pin_memory = False
     separate_role_placement_groups = True
     ray_assigns_device_ids = False
+    # FSDP2 and torch_tpu require non-reentrant activation checkpointing
+    gradient_checkpointing_use_reentrant = False
+    # torch_tpu tensors cannot shallow-copy via .data = across CPU and TPU
+    supports_cross_device_data_swap = False
+    # tpu_dist requires every rank to register non-overlapping subgroups in the same order
+    spmd_subgroup_creation = True
     # torch_tpu lowers compiled graphs to XLA
     compile_backend = "tpu"
     triton_kernels = False

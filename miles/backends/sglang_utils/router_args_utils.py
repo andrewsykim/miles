@@ -4,7 +4,9 @@ from typing import TYPE_CHECKING
 
 try:
     from sglang_router.launch_router import RouterArgs
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name is None or exc.name.split(".", 1)[0] != "sglang_router":
+        raise
     RouterArgs = None  # type: ignore[assignment,misc]
 
 from miles.utils.workers.argv_utils import render_cli_argv

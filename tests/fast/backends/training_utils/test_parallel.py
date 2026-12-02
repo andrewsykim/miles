@@ -123,12 +123,40 @@ from miles.utils.ft_utils.process_group_utils import GroupInfo
 _FSDP_PARALLEL_MODULE = "miles.backends.fsdp_utils.parallel"
 
 
-def test_the_degree_one_axes_get_their_own_single_rank_group(monkeypatch):
+def test_the_degree_one_axes_get_their_own_single_rank_group():
+    self_group = object()
+    gloo_group = object()
+    with (
+        patch(f"{_FSDP_PARALLEL_MODULE}.dist") as dist,
+        patch(
+            f"{_FSDP_PARALLEL_MODULE}.build_fsdp_meshes", return_value={"dp": MagicMock(), "fsdp": MagicMock()}
+        ) as build_meshes,
+        patch(f"{_FSDP_PARALLEL_MODULE}.get_gloo_group", return_value=gloo_group),
+        patch.object(GroupInfo, "_verify_group", lambda self, group, name: None),
+    ):
+        dist.get_world_size.return_value = 4
+        dist.get_rank.return_value = 3
+        dist.new_group.return_value = self_group
+        state = parallel_module.create_fsdp_parallel_state(Namespace(backend=Namespace(dp_replicate_size=1)))
+    build_meshes.assert_called_once_with(device_type="cuda", world_size=4, dp_replicate_size=1)
+    dist.new_group.assert_called_once_with([3])
+    dist.new_subgroups_by_enumeration.assert_not_called()
+    for axis in (state.pp, state.ep, state.etp, state.indep_dp, state.tp, state.cp):
+        assert axis.group is self_group
+        assert (axis.rank, axis.size) == (0, 1)
+    assert (state.intra_dp.rank, state.intra_dp.size) == (3, 4)
+    assert state.intra_dp.gloo_group is None
+    assert state.intra_dp_cp.gloo_group is gloo_group
+
+
+def test_tpu_fsdp_parallel_state_enumerates_subgroups_and_attaches_intra_dp_gloo(monkeypatch):
     from miles import platforms
 
     self_group = object()
     gloo_group = object()
     monkeypatch.setattr(platforms.current_platform, "device_type", "tpu")
+    monkeypatch.setattr(platforms.current_platform, "spmd_subgroup_creation", True)
+    monkeypatch.setattr(platforms.current_platform, "dynamic_shapes", False)
     with (
         patch(f"{_FSDP_PARALLEL_MODULE}.dist") as dist,
         patch(
@@ -143,6 +171,7 @@ def test_the_degree_one_axes_get_their_own_single_rank_group(monkeypatch):
         state = parallel_module.create_fsdp_parallel_state(Namespace(backend=Namespace(dp_replicate_size=1)))
     build_meshes.assert_called_once_with(device_type="tpu", world_size=4, dp_replicate_size=1)
     dist.new_subgroups_by_enumeration.assert_called_once_with([[0], [1], [2], [3]])
+    dist.new_group.assert_not_called()
     for axis in (state.pp, state.ep, state.etp, state.indep_dp, state.tp, state.cp):
         assert axis.group is self_group
         assert (axis.rank, axis.size) == (0, 1)

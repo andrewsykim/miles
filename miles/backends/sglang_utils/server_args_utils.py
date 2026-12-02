@@ -3,7 +3,9 @@ import argparse
 try:
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.utils import get_device
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name is None or exc.name.split(".", 1)[0] != "sglang":
+        raise
     ServerArgs = None  # type: ignore[assignment,misc]
     get_device = None  # type: ignore[assignment]
 

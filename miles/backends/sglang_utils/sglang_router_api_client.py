@@ -7,7 +7,9 @@ from packaging.version import parse
 
 try:
     import sglang_router
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name is None or exc.name.split(".", 1)[0] != "sglang_router":
+        raise
     sglang_router = None  # type: ignore[assignment]
 
 from miles.backends.sglang_utils.sglang_api_client import WorkerType

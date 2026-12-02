@@ -103,10 +103,13 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.arch_adapter = resolve_arch_adapter(self.hf_config)
         validate_hf_config(self.hf_config, verified=self.arch_adapter.verified, rank=dist.get_rank())
         self.precision_policy = self.arch_adapter.resolve_precision(default_precision_policy(args), args)
-        # sdpa/eager ignore FlashAttention's cu_seq_lens, so packed thd rows get an explicit block-causal mask on
-        # every platform (CUDA included). This departs from the old attention_mask=None, which leaked attention
-        # across documents. The mask is O(T^2) per microbatch, e.g. 512 MB for 16k tokens in bf16.
-        self._uses_4d_packed_mask = args.backend.attn_implementation in ("sdpa", "eager") and args.qkv_format == "thd"
+        # Static-shape platforms run packed thd rows with sdpa/eager, which ignore FlashAttention's cu_seq_lens
+        # and need an explicit 4D block-causal mask. Dynamic-shape platforms (CUDA) stay on the original path.
+        self._uses_4d_packed_mask = (
+            not platforms.current_platform.dynamic_shapes
+            and args.backend.attn_implementation in ("sdpa", "eager")
+            and args.qkv_format == "thd"
+        )
         self._static_seq_len = resolve_static_seq_len(args)
         self._packed_mask_dtype = self.precision_policy.autocast_dtype or self.precision_policy.param_dtype
 
@@ -146,9 +149,13 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.model = model
 
         if args.backend.gradient_checkpointing:
-            # Non-reentrant recompute on every platform (CUDA included). It is the variant FSDP2 and torch.compile
-            # support, and it replaces HF's default reentrant checkpointing.
-            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            use_reentrant = platforms.current_platform.gradient_checkpointing_use_reentrant
+            if use_reentrant is None:
+                self.model.gradient_checkpointing_enable()
+            else:
+                self.model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": use_reentrant}
+                )
 
         if args.backend.optimizer == "adam":
             self.optimizer = torch.optim.AdamW(
@@ -323,7 +330,11 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         if is_cpu_offload:
             model.to("cpu", non_blocking=non_blocking)
-            _rebind_buffers_to_device(model, device)
+            if platforms.current_platform.supports_cross_device_data_swap:
+                for buf in model.buffers():
+                    buf.data = buf.data.to(device)
+            else:
+                _rebind_buffers_to_device(model, device)
 
         return model
 
@@ -551,6 +562,7 @@ def _find_shared_state_ids(model: torch.nn.Module) -> tuple[set[int], set[int]]:
     return {k for k, c in p_cnt.items() if c > 1}, {k for k, c in b_cnt.items() if c > 1}
 
 
+@torch.no_grad()
 def _rebind_buffers_to_device(
     model: torch.nn.Module,
     device: torch.device,
@@ -570,7 +582,9 @@ def _rebind_buffers_to_device(
                 continue
             bid = id(buf)
             if shared_ids is None or bid in shared_ids:
-                mod._buffers[name] = moved.setdefault(bid, buf.to(device))
+                if bid not in moved:
+                    moved[bid] = buf.to(device)
+                mod._buffers[name] = moved[bid]
             else:
                 mod._buffers[name] = buf.to(device)
 
@@ -654,20 +668,25 @@ def apply_fsdp2(model, mesh=None, cpu_offload=False, *, args, param_dtype=None, 
         "mesh": mesh,
     }
 
-    premove_device = platforms.current_platform.current_device() if torch.accelerator.is_available() else None
-    shared_p, shared_b = _find_shared_state_ids(model) if premove_device is not None else (set(), set())
-    premove_kw = dict(
-        moved_params={},
-        moved_buffers={},
-        shared_param_ids=shared_p,
-        shared_buffer_ids=shared_b,
-        skip_module_ids=set(),
-    )
-    for unit in (*modules, model):
-        if premove_device is not None:
+    if not platforms.current_platform.supports_cross_device_data_swap and torch.accelerator.is_available():
+        premove_device = platforms.current_platform.current_device()
+        shared_p, shared_b = _find_shared_state_ids(model)
+        premove_kw = dict(
+            moved_params={},
+            moved_buffers={},
+            shared_param_ids=shared_p,
+            shared_buffer_ids=shared_b,
+            skip_module_ids=set(),
+        )
+        for unit in (*modules, model):
             _premove_states_fully_shard_cannot_move(unit, premove_device, **premove_kw)
-        fully_shard(unit, **fsdp_kwargs)
-        premove_kw["skip_module_ids"].update(id(m) for m in unit.modules())
+            fully_shard(unit, **fsdp_kwargs)
+            premove_kw["skip_module_ids"].update(id(m) for m in unit.modules())
+    else:
+        # fully_shard each layer first, then the root model
+        for module in modules:
+            fully_shard(module, **fsdp_kwargs)
+        fully_shard(model, **fsdp_kwargs)
 
     if not platforms.current_platform.premul_sum_reduce:
         for module in model.modules():

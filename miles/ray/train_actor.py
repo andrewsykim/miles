@@ -77,10 +77,12 @@ class WeightUpdateOutput:
         return cls(weight_version=weight_version, failed_cell_ids=tuple(failed_cell_ids))
 
 
-def _held_gpu_ids() -> list[int]:
+def _held_gpu_ids() -> list[int | str]:
     # a train rank in a Kubernetes pod runs outside any Ray worker, on the pod GPU of its index
     if CELL_INDEX_ENV_VAR in os.environ:
         return [read_worker_in_pod_index(os.environ)]
+    if current_platform.ray_accelerator_resource == "GPU":
+        return ray.get_gpu_ids()
     return [int(device_id) for device_id in _ray_device_ids()]
 
 
